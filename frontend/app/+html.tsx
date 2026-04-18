@@ -13,21 +13,21 @@ export default function Root({ children }: PropsWithChildren) {
           content="width=device-width, initial-scale=1, shrink-to-fit=no, viewport-fit=cover"
         />
         <title>Milord Sender</title>
-        <meta name="description" content="Envoyez des messages personnalisés à vos contacts avec élégance" />
+        <meta name="description" content="Envois SMS personnalisés depuis votre fichier clients" />
 
         {/* PWA / iOS Safari */}
         <meta name="apple-mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
         <meta name="apple-mobile-web-app-title" content="Milord" />
         <meta name="mobile-web-app-capable" content="yes" />
-        <meta name="theme-color" content="#0A0D14" />
+        <meta name="theme-color" content="#0A0A0A" />
         <link rel="apple-touch-icon" href="/assets/assets/images/icon.png" />
 
         {/* Google Fonts */}
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link
-          href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;900&family=Manrope:wght@400;500;600;700&display=swap"
+          href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap"
           rel="stylesheet"
         />
 
@@ -51,7 +51,7 @@ export default function Root({ children }: PropsWithChildren) {
           overflow: "hidden",
           display: "flex",
           flexDirection: "column",
-          backgroundColor: "#0A0D14",
+          backgroundColor: "#0A0A0A",
         }}
       >
         {children}
