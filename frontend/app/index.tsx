@@ -79,10 +79,49 @@ function personalize(tpl: string, c: Contact): string {
     .replace(/\{nom\}/gi, c.nom || "");
 }
 
+function cleanPhone(raw: string): string {
+  // Keep leading + if present, strip all non-digits otherwise
+  const trimmed = (raw || "").trim();
+  const hasPlus = trimmed.startsWith("+");
+  const digits = trimmed.replace(/[^\d]/g, "");
+  return hasPlus ? `+${digits}` : digits;
+}
+
 function buildSmsUrl(phone: string, body: string): string {
+  const cleaned = cleanPhone(phone);
   const encoded = encodeURIComponent(body);
-  // iOS uses '&body=' after the phone number
-  return `sms:${phone}&body=${encoded}`;
+  // iOS uses '&body=' after the phone number (iOS 6+)
+  return `sms:${cleaned}&body=${encoded}`;
+}
+
+function triggerSmsUrl(url: string): boolean {
+  if (Platform.OS !== "web") {
+    Linking.openURL(url).catch(() => {});
+    return true;
+  }
+  try {
+    // Prefer an anchor click with target="_top" so it escapes any iframe context
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_top";
+    a.rel = "noopener";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      try { document.body.removeChild(a); } catch {}
+    }, 1000);
+    return true;
+  } catch {
+    try {
+      // Fallback to window.top.location for iframe breakout
+      if (window.top) window.top.location.href = url;
+      else window.location.href = url;
+      return true;
+    } catch {
+      return false;
+    }
+  }
 }
 
 async function pickTextFileWeb(): Promise<string | null> {
@@ -581,16 +620,7 @@ function SendScreen({
     if (!c) return false;
     const body = personalize(state.template, c);
     const url = buildSmsUrl(c.telephone, body);
-    try {
-      if (Platform.OS === "web") {
-        window.location.href = url;
-      } else {
-        Linking.openURL(url);
-      }
-      return true;
-    } catch {
-      return false;
-    }
+    return triggerSmsUrl(url);
   };
 
   // Rapid mode: open next in queue when user returns to app
