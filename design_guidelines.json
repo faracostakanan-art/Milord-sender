@@ -1,0 +1,113 @@
+{
+  "theme": "DARK",
+  "archetype": "5 (Jewel & Luxury)",
+  "colors": {
+    "background": "#0A0D14",
+    "surface": "#141824",
+    "surface_glass": "rgba(20, 24, 36, 0.75)",
+    "primary": "#D4AF37",
+    "primary_hover": "#E5C158",
+    "primary_active": "#B8962E",
+    "text_main": "#FFFFFF",
+    "text_muted": "#94A3B8",
+    "border": "rgba(212, 175, 55, 0.2)",
+    "border_light": "rgba(255, 255, 255, 0.05)",
+    "success": "#4CAF50",
+    "error": "#EF4444"
+  },
+  "typography": {
+    "headings": {
+      "family": "Playfair Display, serif",
+      "weight": "700"
+    },
+    "body": {
+      "family": "Manrope, sans-serif",
+      "weight": "400",
+      "weight_bold": "600"
+    },
+    "sizes": {
+      "h1": "text-4xl tracking-tight",
+      "h2": "text-2xl tracking-tight",
+      "h3": "text-xl",
+      "body": "text-base leading-relaxed",
+      "small": "text-sm text-muted"
+    }
+  },
+  "spacing": {
+    "screen_padding": "p-6",
+    "card_padding": "p-5",
+    "item_gap": "gap-4",
+    "touch_target_min_height": "min-h-[48px]"
+  },
+  "borders": {
+    "radius_card": "rounded-2xl",
+    "radius_button": "rounded-xl",
+    "radius_input": "rounded-xl",
+    "width": "border"
+  },
+  "shadows": {
+    "glass": "shadow-[0_8px_32px_rgba(0,0,0,0.12)]",
+    "glow": "shadow-[0_0_15px_rgba(212,175,55,0.3)]"
+  },
+  "icons": {
+    "library": "@expo/vector-icons",
+    "preferred_set": "Feather",
+    "color_default": "#FFFFFF",
+    "color_primary": "#D4AF37"
+  },
+  "layout_rules": {
+    "general": "Mobile-first portrait optimized. If viewed on desktop, limit max-width to 480px and center the container to simulate a mobile screen.",
+    "navigation": "Use a simple stack navigation or conditional rendering for screens, with a clear back button (Chevron left) in the top left.",
+    "buttons": "CRITICAL: All interactive elements must have a minimum height of 48px to meet iOS touch target guidelines.",
+    "inputs": "Text inputs must have a font size of at least 16px to prevent iOS Safari from auto-zooming when focused.",
+    "pwa_specifics": "Include PWA manifest and meta tags: <meta name='apple-mobile-web-app-capable' content='yes'> and <meta name='apple-mobile-web-app-status-bar-style' content='black-translucent'>"
+  },
+  "components": {
+    "card": "Background surface color (#141824), 1px gold-tinted border (rgba(212, 175, 55, 0.2)), rounded-2xl, p-5.",
+    "button_primary": "Background primary (#D4AF37), text #0A0D14, rounded-xl, min-h-[48px], flex items-center justify-center font-bold text-base.",
+    "button_secondary": "Background transparent, border 1px solid #D4AF37, text #D4AF37, rounded-xl, min-h-[48px], flex items-center justify-center font-bold text-base.",
+    "input": "Background #0A0D14, border 1px solid rgba(255, 255, 255, 0.1), text-white, rounded-xl, p-4, text-base. Focus state border should be #D4AF37.",
+    "progress_bar": "Height 8px, rounded-full, background rgba(255, 255, 255, 0.1), fill #D4AF37.",
+    "list_item": "Flex row, items center, justify between, p-4, border-b 1px solid rgba(255, 255, 255, 0.05).",
+    "badge": "Background rgba(212, 175, 55, 0.1), text #D4AF37, px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider."
+  },
+  "screens": {
+    "Home": {
+      "description": "Dashboard with Milord Sender branding. Display an elegant header (Playfair Display). Primary actions: 'Nouvelle Campagne' (New Campaign). Below, list recent campaigns or saved templates.",
+      "visuals": "Use the vintage wax seal image as a subtle avatar or header background."
+    },
+    "Import": {
+      "description": "Screen to input contacts. Provide a large text area for pasting CSV data (prenom,nom,tel). Include instructions below. Button to 'Continuer'."
+    },
+    "TemplateEditor": {
+      "description": "Text input for the SMS message. A toolbar above the keyboard with two pill-shaped buttons: '{prenom}' and '{nom}' to quickly insert placeholders. Below, a card showing a live preview of the first contact."
+    },
+    "SendingList": {
+      "description": "List of all imported contacts. A sticky header showing progress (e.g., '5 / 100 Envoyés') with a progress bar. Each row displays the contact name, phone number, and a large 'Envoyer' (Send) button. Clicking 'Envoyer' triggers the sms: URL scheme."
+    }
+  },
+  "media": {
+    "images": {
+      "vintage_seal": {
+        "url": "https://images.unsplash.com/photo-1774891937502-1e81281854eb?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NTYxODd8MHwxfHNlYXJjaHwxfHx2aW50YWdlJTIwbGV0dGVyJTIwd2F4JTIwc2VhbHxlbnwwfHx8fDE3NzY1NDgwMDh8MA&ixlib=rb-4.1.0&q=85",
+        "description": "Vintage letter wax seal for elegant branding touches, avatars, or empty states"
+      },
+      "pocket_watch": {
+        "url": "https://images.unsplash.com/photo-1599423256402-939fc3e8112d?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA2MjJ8MHwxfHNlYXJjaHwxfHxnZW50bGVtYW4lMjBwb2NrZXQlMjB3YXRjaHxlbnwwfHx8fDE3NzY1NDgwMDh8MA&ixlib=rb-4.1.0&q=85",
+        "description": "Silver and gold analog watch, can be used for history or timeline backgrounds"
+      }
+    }
+  },
+  "test_attributes": {
+    "general": "All interactive and key informational elements MUST include a data-testid attribute.",
+    "examples": ["data-testid='import-contacts-button'", "data-testid='template-input'", "data-testid='send-sms-button'"]
+  },
+  "instructions_to_main_agent": [
+    "1. Initialize the project as an Expo React Native Web app as requested by the user ('PWA Expo avec React Native Web'). If constrained to React JS, build a strict mobile-first PWA (max-width: 480px, centered layout).",
+    "2. Implement standard React Native components (View, Text, TextInput, TouchableOpacity, ScrollView) and style them using StyleSheet to match the provided Tailwind-like properties (or use NativeWind if configured).",
+    "3. PWA Meta Tags: Add <meta name='apple-mobile-web-app-capable' content='yes'> to the index.html/Head to allow 'Add to Home Screen' on iOS Safari without browser chrome.",
+    "4. Implement the SMS functionality using `Linking.openURL('sms:${phoneNumber}&body=${encodeURIComponent(message)}')`. Note: on iOS, use `sms:${phoneNumber}&body=` (using '&' instead of '?' for body).",
+    "5. Contact Parsing: Handle pasted text containing commas, tabs, or newlines to extract {prenom}, {nom}, and {tel}.",
+    "6. Styling: Follow the 'Milord' luxury aesthetic: Dark background (#0A0D14), Gold accents (#D4AF37), Playfair Display for headers, Manrope for body. Avoid emojis; use @expo/vector-icons (Feather) instead."
+  ]
+}
