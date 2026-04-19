@@ -48,6 +48,13 @@
     ],
     "experiments": {
       "typedRoutes": true
-    }
+    },
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "96ab5b5e-2cee-4029-9776-20ffdce6f57e"
+      }
+    },
+    "owner": "kananlevrai"
   }
 }
