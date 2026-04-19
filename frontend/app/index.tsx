@@ -138,6 +138,28 @@ function triggerSmsUrl(url: string): boolean {
 }
 
 async function pickTextFileWeb(): Promise<string | null> {
+  if (Platform.OS !== "web") {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const DocumentPicker = require("expo-document-picker");
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const FileSystem = require("expo-file-system");
+      const res = await DocumentPicker.getDocumentAsync({
+        type: ["text/csv", "text/plain", "text/comma-separated-values", "application/csv", "*/*"],
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      if (res.canceled) return null;
+      const asset = res.assets && res.assets[0];
+      if (!asset) return null;
+      const content = await FileSystem.readAsStringAsync(asset.uri, {
+        encoding: FileSystem.EncodingType?.UTF8 || "utf8",
+      });
+      return String(content || "");
+    } catch (e) {
+      return null;
+    }
+  }
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
@@ -153,7 +175,6 @@ async function pickTextFileWeb(): Promise<string | null> {
     };
     document.body.appendChild(input);
     input.click();
-    // cleanup later
     setTimeout(() => {
       try { document.body.removeChild(input); } catch {}
     }, 60000);
@@ -386,18 +407,9 @@ function ImportScreen({
   const contacts = useMemo(() => parseContacts(raw), [raw]);
 
   const pickFile = async () => {
-    if (Platform.OS !== "web") {
-      Alert.alert("Non supporté", "L'import de fichier est disponible dans le navigateur.");
-      return;
-    }
     const content = await pickTextFileWeb();
     if (content != null) {
       setRaw(content);
-      // file name
-      try {
-        const inputs = document.querySelectorAll("input[type=file]");
-        // name capture done inline above in the promise — we rely on parsing only
-      } catch {}
       setFileName("Fichier chargé ✓");
     }
   };
