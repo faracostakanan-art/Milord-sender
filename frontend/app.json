@@ -15,10 +15,14 @@
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive-icon.png",
-        "backgroundColor": "#0A0D14"
+        "backgroundColor": "#FF3B5C"
       },
       "edgeToEdgeEnabled": true,
-      "package": "com.milord.sender"
+      "package": "com.milord.sender",
+      "permissions": [
+        "android.permission.SEND_SMS",
+        "android.permission.READ_PHONE_STATE"
+      ]
     },
     "web": {
       "bundler": "metro",
@@ -26,8 +30,8 @@
       "favicon": "./assets/images/favicon.png",
       "name": "Milord Sender",
       "shortName": "Milord",
-      "themeColor": "#D4AF37",
-      "backgroundColor": "#0A0D14",
+      "themeColor": "#FF3B5C",
+      "backgroundColor": "#0A0A0A",
       "display": "standalone"
     },
     "plugins": [
@@ -38,7 +42,7 @@
           "image": "./assets/images/splash-icon.png",
           "imageWidth": 200,
           "resizeMode": "contain",
-          "backgroundColor": "#0A0D14"
+          "backgroundColor": "#0A0A0A"
         }
       ]
     ],

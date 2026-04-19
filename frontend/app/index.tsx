@@ -12,10 +12,22 @@ import {
   Linking,
   Alert,
   ActivityIndicator,
+  PermissionsAndroid,
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { Feather } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+
+// Native SMS sender — Android only, loaded conditionally to avoid web crashes
+let NativeSms: { sendSms?: (phone: string, text: string, sim?: number) => Promise<void> } = {};
+if (Platform.OS === "android") {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    NativeSms = require("expo-android-sms-sender");
+  } catch (e) {
+    NativeSms = {};
+  }
+}
 
 // ---------- Colors (Crimson / Dark) ----------
 const C = {
@@ -47,6 +59,7 @@ type State = {
 
 const STORAGE_KEY = "milord.state.v2";
 const DEFAULT_TEMPLATE = "Bonjour {prenom} {nom},";
+const DEFAULT_DELAY_MS = 1500; // 1.5s between SMS
 
 // ---------- Helpers ----------
 function parseContacts(raw: string): Contact[] {
@@ -597,7 +610,12 @@ function SendScreen({
 }) {
   const [sentSet, setSentSet] = useState<Set<number>>(new Set(state.sent));
   const [rapidMode, setRapidMode] = useState(false);
+  const [currentIdx, setCurrentIdx] = useState<number | null>(null);
+  const [delayMs, setDelayMs] = useState(DEFAULT_DELAY_MS);
+  const [errorCount, setErrorCount] = useState(0);
   const rapidRef = useRef({ active: false, queue: [] as number[] });
+
+  const isAndroidNative = Platform.OS === "android" && !!NativeSms.sendSms;
 
   const total = state.contacts.length;
   const sent = sentSet.size;
@@ -623,24 +641,37 @@ function SendScreen({
     return triggerSmsUrl(url);
   };
 
-  // Rapid mode: open next in queue when user returns to app
+  // Ask for Android SEND_SMS + READ_PHONE_STATE once
+  const requestAndroidPermission = async (): Promise<boolean> => {
+    if (Platform.OS !== "android") return true;
+    try {
+      const res = await PermissionsAndroid.requestMultiple([
+        PermissionsAndroid.PERMISSIONS.SEND_SMS,
+        PermissionsAndroid.PERMISSIONS.READ_PHONE_STATE,
+      ]);
+      return res["android.permission.SEND_SMS"] === PermissionsAndroid.RESULTS.GRANTED;
+    } catch {
+      return false;
+    }
+  };
+
+  // Rapid mode on web/iOS: open next in queue when user returns to app
   useEffect(() => {
     if (Platform.OS !== "web") return;
     const handler = () => {
       if (!rapidRef.current.active) return;
       if (document.visibilityState !== "visible") return;
-      // Small delay then open next
       setTimeout(() => {
         if (!rapidRef.current.active) return;
         const q = rapidRef.current.queue;
         if (q.length === 0) {
           rapidRef.current.active = false;
           setRapidMode(false);
+          setCurrentIdx(null);
           return;
         }
         const nextIdx = q.shift()!;
-        // mark previous as sent (the one user just came back from)
-        // Handled by caller via markSent after openSms
+        setCurrentIdx(nextIdx);
         openSmsFor(nextIdx);
         markSent(nextIdx);
       }, 600);
@@ -650,7 +681,33 @@ function SendScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.contacts, state.template, sentSet]);
 
-  const startRapid = () => {
+  // Android native automatic send loop with delay
+  const runAndroidLoop = async (queue: number[]) => {
+    for (const idx of queue) {
+      if (!rapidRef.current.active) break;
+      const c = state.contacts[idx];
+      if (!c) continue;
+      const body = personalize(state.template, c);
+      setCurrentIdx(idx);
+      try {
+        await NativeSms.sendSms!(cleanPhone(c.telephone), body);
+        await markSent(idx);
+      } catch (e: any) {
+        setErrorCount((n) => n + 1);
+        // Keep going on error, but log it
+        console.warn("SMS failed for", c.telephone, e?.message || e);
+      }
+      // Delay between SMS
+      if (rapidRef.current.active) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+    rapidRef.current.active = false;
+    setRapidMode(false);
+    setCurrentIdx(null);
+  };
+
+  const startRapid = async () => {
     const queue: number[] = [];
     for (let i = 0; i < state.contacts.length; i++) {
       if (!sentSet.has(i)) queue.push(i);
@@ -659,16 +716,49 @@ function SendScreen({
       Alert.alert("Terminé", "Tous les SMS ont déjà été envoyés.");
       return;
     }
+
+    if (isAndroidNative) {
+      const ok = await requestAndroidPermission();
+      if (!ok) {
+        Alert.alert(
+          "Permission refusée",
+          "Milord a besoin de la permission SEND_SMS pour envoyer automatiquement les SMS. Activez-la dans les paramètres de l'application."
+        );
+        return;
+      }
+      const minutes = Math.ceil((queue.length * delayMs) / 60000);
+      Alert.alert(
+        "Envoi automatique",
+        `${queue.length} SMS vont être envoyés automatiquement depuis votre carte SIM.\n\n⏱ Délai entre chaque : ${(delayMs / 1000).toFixed(1)}s\n⏳ Durée estimée : ~${minutes} min\n\n⚠️ Chaque SMS sera facturé selon votre forfait opérateur.`,
+        [
+          { text: "Annuler", style: "cancel" },
+          {
+            text: "Démarrer",
+            onPress: () => {
+              setErrorCount(0);
+              rapidRef.current.active = true;
+              setRapidMode(true);
+              runAndroidLoop(queue);
+            },
+          },
+        ]
+      );
+      return;
+    }
+
+    // Web / iOS fallback (semi-automatic)
     const confirmMsg =
       `Mode rapide : ${queue.length} SMS à envoyer.\n\n` +
-      `⚠️ Apple ne permet pas d'envoi automatique depuis le web. ` +
+      `⚠️ Cette plateforme ne permet pas l'envoi 100% automatique. ` +
       `Pour chaque SMS :\n1. Tapez sur "Envoyer" dans Messages\n2. Revenez dans Milord\n` +
-      `Le SMS suivant s'ouvrira automatiquement.`;
+      `Le SMS suivant s'ouvrira automatiquement.\n\n` +
+      `➡️ Pour un envoi 100% automatique, installez l'APK Android de Milord.`;
     const go = () => {
       rapidRef.current.active = true;
-      rapidRef.current.queue = queue.slice(1); // first one we open now
+      rapidRef.current.queue = queue.slice(1);
       setRapidMode(true);
       const first = queue[0];
+      setCurrentIdx(first);
       openSmsFor(first);
       markSent(first);
     };
@@ -686,6 +776,7 @@ function SendScreen({
     rapidRef.current.active = false;
     rapidRef.current.queue = [];
     setRapidMode(false);
+    setCurrentIdx(null);
   };
 
   const resetProgress = async () => {
@@ -737,6 +828,30 @@ function SendScreen({
           )}
         </View>
 
+        {/* Delay selector (Android native only) */}
+        {isAndroidNative && remaining > 0 && !rapidMode && (
+          <View style={styles.delayBox}>
+            <Text style={styles.delayLabel}>Délai entre chaque SMS</Text>
+            <View style={{ flexDirection: "row", gap: 8, marginTop: 8 }}>
+              {[500, 1000, 1500, 3000, 5000].map((ms) => (
+                <TouchableOpacity
+                  key={ms}
+                  style={[styles.delayChip, delayMs === ms && styles.delayChipActive]}
+                  onPress={() => setDelayMs(ms)}
+                  testID={`delay-${ms}-btn`}
+                >
+                  <Text style={[styles.delayChipText, delayMs === ms && styles.delayChipTextActive]}>
+                    {(ms / 1000).toFixed(ms >= 1000 ? 0 : 1)}s
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <Text style={styles.delayHelp}>
+              Recommandé : 1,5s pour éviter le blocage opérateur (anti-spam).
+            </Text>
+          </View>
+        )}
+
         {/* Rapid mode button */}
         {remaining > 0 && (
           rapidMode ? (
@@ -746,7 +861,7 @@ function SendScreen({
               testID="stop-rapid-btn"
             >
               <Feather name="pause" size={18} color="#FFFFFF" />
-              <Text style={styles.btnPrimaryText}>  Arrêter le mode rapide</Text>
+              <Text style={styles.btnPrimaryText}>  Arrêter l&apos;envoi</Text>
             </TouchableOpacity>
           ) : (
             <TouchableOpacity
@@ -756,7 +871,9 @@ function SendScreen({
               activeOpacity={0.85}
             >
               <Text style={styles.btnPrimaryText}>
-                ⚡  Envoyer les {remaining} SMS (mode rapide)
+                {isAndroidNative
+                  ? `⚡  Envoyer les ${remaining} SMS automatiquement`
+                  : `⚡  Envoyer les ${remaining} SMS (mode rapide)`}
               </Text>
             </TouchableOpacity>
           )
@@ -767,7 +884,21 @@ function SendScreen({
           <View style={styles.rapidHint}>
             <Feather name="zap" size={14} color={C.primary} />
             <Text style={styles.rapidHintText}>
-              Mode rapide actif. Envoyez le SMS dans Messages puis revenez dans Milord — le suivant s&apos;ouvrira tout seul.
+              {isAndroidNative
+                ? (currentIdx !== null && state.contacts[currentIdx]
+                    ? `Envoi en cours : ${state.contacts[currentIdx].prenom} ${state.contacts[currentIdx].nom}${errorCount > 0 ? `  ·  ${errorCount} échec${errorCount > 1 ? "s" : ""}` : ""}`
+                    : "Envoi automatique en cours…")
+                : "Mode rapide actif. Envoyez le SMS dans Messages puis revenez dans Milord — le suivant s'ouvrira tout seul."}
+            </Text>
+          </View>
+        )}
+
+        {/* Android native info badge */}
+        {isAndroidNative && !rapidMode && remaining > 0 && (
+          <View style={styles.autoBadge}>
+            <Feather name="zap" size={14} color={C.imessage} />
+            <Text style={styles.autoBadgeText}>
+              Envoi 100% automatique activé (via ta carte SIM)
             </Text>
           </View>
         )}
@@ -1289,6 +1420,70 @@ const styles = StyleSheet.create({
     color: C.text,
     fontSize: 12,
     lineHeight: 17,
+    fontFamily: FONT,
+  },
+
+  // delay selector
+  delayBox: {
+    backgroundColor: C.surface,
+    borderRadius: 14,
+    padding: 14,
+    marginTop: 14,
+    borderWidth: 1,
+    borderColor: C.border,
+  },
+  delayLabel: {
+    color: C.text,
+    fontSize: 13,
+    fontWeight: "700",
+    fontFamily: FONT,
+  },
+  delayChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: C.border,
+    backgroundColor: C.bg,
+  },
+  delayChipActive: {
+    backgroundColor: C.primaryDim,
+    borderColor: C.primary,
+  },
+  delayChipText: {
+    color: C.muted,
+    fontSize: 13,
+    fontWeight: "700",
+    fontFamily: FONT,
+  },
+  delayChipTextActive: {
+    color: C.primary,
+  },
+  delayHelp: {
+    color: C.muted,
+    fontSize: 11,
+    fontFamily: FONT,
+    marginTop: 10,
+    lineHeight: 15,
+  },
+
+  // auto badge
+  autoBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: C.imessageDim,
+    borderWidth: 1,
+    borderColor: "rgba(52,199,89,0.3)",
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginTop: 10,
+  },
+  autoBadgeText: {
+    color: C.imessage,
+    fontSize: 12,
+    fontWeight: "700",
     fontFamily: FONT,
   },
 
