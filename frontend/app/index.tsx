@@ -49,47 +49,150 @@ const C = {
 const FONT = Platform.select({ web: "'Manrope', sans-serif", default: "System" });
 
 // ---------- Types ----------
-type Contact = { prenom: string; nom: string; telephone: string };
+type Contact = {
+  telephone: string;
+  fields: Record<string, string>; // all columns by name (lowercase, slugified)
+};
 
 type State = {
   contacts: Contact[];
   template: string;
   sent: number[]; // indices of sent contacts
+  columns?: string[]; // detected column names
 };
 
 const STORAGE_KEY = "milord.state.v2";
 const DEFAULT_TEMPLATE = "Bonjour {prenom} {nom},";
 const DEFAULT_DELAY_MS = 1500; // 1.5s between SMS
 
+const PHONE_HINTS = [
+  "telephone", "tel", "phone", "mobile", "portable",
+  "numero", "num", "gsm", "cellular", "cell", "sms",
+];
+
+function looksLikePhone(s: string): boolean {
+  return /^[+\d][\d\s().-]{5,}$/.test((s || "").trim());
+}
+
+function slug(s: string): string {
+  return (s || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
 // ---------- Helpers ----------
-function parseContacts(raw: string): Contact[] {
+function parseContacts(raw: string): { contacts: Contact[]; columns: string[] } {
   const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const out: Contact[] = [];
-  for (const line of lines) {
-    // support pipes, commas, semicolons, tabs
-    const parts = line.split(/[,;|\t]/).map((p) => p.trim()).filter(Boolean);
-    if (parts.length === 0) continue;
-    const phoneIdx = parts.findIndex((p) => /^[+\d][\d\s().-]{5,}$/.test(p));
-    let prenom = "", nom = "", telephone = "";
-    if (phoneIdx >= 0) {
-      telephone = parts[phoneIdx].replace(/\s+/g, "");
-      const others = parts.filter((_, i) => i !== phoneIdx);
-      prenom = others[0] || "";
-      nom = others[1] || "";
-    } else {
-      telephone = (parts[parts.length - 1] || "").replace(/\s+/g, "");
-      prenom = parts[0] || "";
-      nom = parts[1] || "";
-    }
-    if (telephone) out.push({ prenom, nom, telephone });
+  if (lines.length === 0) return { contacts: [], columns: [] };
+
+  // Detect best separator on first line: tab, pipe, semicolon, comma
+  const seps: { ch: string; re: RegExp; count: number }[] = [
+    { ch: "\t", re: /\t/g, count: 0 },
+    { ch: "|", re: /\|/g, count: 0 },
+    { ch: ";", re: /;/g, count: 0 },
+    { ch: ",", re: /,/g, count: 0 },
+  ];
+  for (const s of seps) s.count = (lines[0].match(s.re) || []).length;
+  seps.sort((a, b) => b.count - a.count);
+  const sepCh = seps[0].count > 0 ? seps[0].ch : ",";
+  const splitRe = new RegExp(
+    sepCh === "\t" ? "\\t" : sepCh === "|" ? "\\|" : sepCh === ";" ? ";" : ","
+  );
+
+  const splitLine = (line: string) =>
+    line.split(splitRe).map((c) => c.replace(/^\s*"|"\s*$/g, "").trim());
+
+  // Detect header row: at least one cell that does NOT look like a phone AND no cell looks like an email
+  const firstCells = splitLine(lines[0]);
+  const anyPhone = firstCells.some((c) => looksLikePhone(c));
+  const anyEmail = firstCells.some((c) => /@/.test(c));
+  const hasHeader = !anyPhone && !anyEmail && firstCells.length >= 2;
+
+  let columns: string[];
+  let dataLines: string[];
+  if (hasHeader) {
+    columns = firstCells.map((h, i) => slug(h) || `col${i + 1}`);
+    dataLines = lines.slice(1);
+  } else {
+    // legacy 3-col format: prenom, nom, telephone (auto-detect phone position)
+    columns = ["prenom", "nom", "telephone"];
+    dataLines = lines;
   }
-  return out;
+
+  // Find phone column index by name hint, else by content scan
+  let phoneIdx = columns.findIndex((c) => PHONE_HINTS.some((h) => c.includes(h)));
+
+  const contacts: Contact[] = [];
+  for (const line of dataLines) {
+    const cells = splitLine(line);
+    if (cells.every((c) => !c)) continue;
+
+    // detect phone for this row
+    let telephone = "";
+    let usedIdx = phoneIdx;
+    if (phoneIdx >= 0 && cells[phoneIdx] && looksLikePhone(cells[phoneIdx])) {
+      telephone = cells[phoneIdx];
+    } else {
+      const idx = cells.findIndex((c) => looksLikePhone(c));
+      if (idx >= 0) {
+        telephone = cells[idx];
+        usedIdx = idx;
+      }
+    }
+    if (!telephone) continue;
+    telephone = telephone.replace(/\s+/g, "");
+
+    // build fields dictionary
+    const fields: Record<string, string> = {};
+    for (let i = 0; i < cells.length; i++) {
+      const key = columns[i] || `col${i + 1}`;
+      fields[key] = cells[i] || "";
+    }
+    // ensure 'telephone' alias is set so {telephone} works in templates
+    if (!fields["telephone"]) fields["telephone"] = telephone;
+    if (usedIdx >= 0 && columns[usedIdx]) {
+      // also alias the detected column under its real name
+    }
+
+    contacts.push({ telephone, fields });
+  }
+
+  // Recompute final columns from any contact (in case header missed cols)
+  const colSet = new Set<string>(columns);
+  for (const c of contacts) Object.keys(c.fields).forEach((k) => colSet.add(k));
+  return { contacts, columns: Array.from(colSet) };
 }
 
 function personalize(tpl: string, c: Contact): string {
-  return tpl
-    .replace(/\{prenom\}/gi, c.prenom || "")
-    .replace(/\{nom\}/gi, c.nom || "");
+  return (tpl || "").replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, key) => {
+    const k = slug(key);
+    if (c.fields && Object.prototype.hasOwnProperty.call(c.fields, k)) {
+      return c.fields[k] || "";
+    }
+    // backwards-compat: if old contacts only had prenom/nom/telephone direct props
+    const anyC = c as any;
+    if (k === "prenom" && anyC.prenom) return anyC.prenom;
+    if (k === "nom" && anyC.nom) return anyC.nom;
+    if (k === "telephone" && anyC.telephone) return anyC.telephone;
+    return "";
+  });
+}
+
+// Get a friendly display name for a contact
+function contactDisplayName(c: Contact): string {
+  const f = c.fields || {};
+  const parts: string[] = [];
+  for (const k of ["prenom", "first", "firstname", "first_name", "name"]) {
+    if (f[k]) { parts.push(f[k]); break; }
+  }
+  for (const k of ["nom", "last", "lastname", "last_name", "surname"]) {
+    if (f[k]) { parts.push(f[k]); break; }
+  }
+  if (parts.length > 0) return parts.join(" ").trim();
+  return c.telephone;
 }
 
 function cleanPhone(raw: string): string {
@@ -186,7 +289,7 @@ type Screen = "home" | "import" | "template" | "send";
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>("home");
-  const [state, setState] = useState<State>({ contacts: [], template: DEFAULT_TEMPLATE, sent: [] });
+  const [state, setState] = useState<State>({ contacts: [], template: DEFAULT_TEMPLATE, sent: [], columns: [] });
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
@@ -194,10 +297,20 @@ export default function App() {
       if (raw) {
         try {
           const parsed = JSON.parse(raw);
+          // migrate old format ({prenom, nom, telephone}) to new ({telephone, fields})
+          const migrated = (parsed.contacts || []).map((c: any) => {
+            if (c && c.fields) return c;
+            const fields: Record<string, string> = {};
+            if (c?.prenom) fields["prenom"] = c.prenom;
+            if (c?.nom) fields["nom"] = c.nom;
+            if (c?.telephone) fields["telephone"] = c.telephone;
+            return { telephone: c?.telephone || "", fields };
+          });
           setState({
-            contacts: parsed.contacts || [],
+            contacts: migrated,
             template: parsed.template || DEFAULT_TEMPLATE,
             sent: parsed.sent || [],
+            columns: parsed.columns || [],
           });
         } catch {}
       }
@@ -230,7 +343,7 @@ export default function App() {
               onStart={() => setScreen(state.contacts.length > 0 ? "send" : "import")}
               onGoImport={() => setScreen("import")}
               onReset={async () => {
-                await update({ contacts: [], template: DEFAULT_TEMPLATE, sent: [] });
+                await update({ contacts: [], template: DEFAULT_TEMPLATE, sent: [], columns: [] });
               }}
             />
           )}
@@ -238,8 +351,8 @@ export default function App() {
             <ImportScreen
               initial={state.contacts}
               onBack={() => setScreen("home")}
-              onNext={async (contacts) => {
-                await update({ contacts, sent: [] });
+              onNext={async (contacts, columns) => {
+                await update({ contacts, columns, sent: [] });
                 setScreen("template");
               }}
             />
@@ -248,6 +361,7 @@ export default function App() {
             <TemplateScreen
               template={state.template}
               contacts={state.contacts}
+              columns={state.columns || []}
               onBack={() => setScreen("import")}
               onNext={async (template) => {
                 await update({ template });
@@ -395,22 +509,35 @@ function ImportScreen({
 }: {
   initial: Contact[];
   onBack: () => void;
-  onNext: (c: Contact[]) => void;
+  onNext: (c: Contact[], columns: string[]) => void;
 }) {
-  const [raw, setRaw] = useState(
-    initial && initial.length
-      ? initial.map((c) => `${c.prenom},${c.nom},${c.telephone}`).join("\n")
-      : ""
-  );
+  // Rebuild raw text from existing contacts (preserve all columns)
+  const initialRaw = useMemo(() => {
+    if (!initial || initial.length === 0) return "";
+    const cols = Array.from(
+      new Set(initial.flatMap((c) => Object.keys(c.fields || {})))
+    );
+    const header = cols.join(",");
+    const lines = initial.map((c) => cols.map((k) => c.fields?.[k] ?? "").join(","));
+    return [header, ...lines].join("\n");
+  }, [initial]);
+
+  const [raw, setRaw] = useState(initialRaw);
   const [fileName, setFileName] = useState<string>("");
   const [helpOpen, setHelpOpen] = useState(false);
-  const contacts = useMemo(() => parseContacts(raw), [raw]);
+  const parsed = useMemo(() => parseContacts(raw), [raw]);
+  const contacts = parsed.contacts;
+  const columns = parsed.columns;
 
   const pickFile = async () => {
-    const content = await pickTextFileWeb();
-    if (content != null) {
-      setRaw(content);
-      setFileName("Fichier chargé ✓");
+    try {
+      const content = await pickTextFileWeb();
+      if (content != null) {
+        setRaw(content);
+        setFileName("Fichier chargé ✓");
+      }
+    } catch (e: any) {
+      Alert.alert("Erreur", `Impossible de lire le fichier : ${e?.message || e}`);
     }
   };
 
@@ -422,8 +549,8 @@ function ImportScreen({
       <ScrollView contentContainerStyle={{ padding: 24, paddingBottom: 140 }}>
         <Text style={styles.h1}>Importez votre fichier</Text>
         <Text style={styles.help}>
-          Le fichier peut être au format <Text style={styles.tag}>.csv</Text> (virgules) ou{" "}
-          <Text style={styles.tag}>.txt</Text> (barres verticales).
+          Format <Text style={styles.tag}>.csv</Text> (virgules), <Text style={styles.tag}>.txt</Text> (barres verticales), tabulations ou points-virgules.
+          La 1<Text style={{ fontSize: 9 }}>ère</Text> ligne peut contenir les noms de colonnes.
         </Text>
 
         <TouchableOpacity
@@ -455,12 +582,13 @@ function ImportScreen({
         </TouchableOpacity>
         {helpOpen && (
           <View style={styles.helpBox}>
-            <Text style={styles.helpBoxTitle}>CSV (virgules)</Text>
+            <Text style={styles.helpBoxTitle}>Avec en-têtes (recommandé)</Text>
+            <Text style={styles.code}>{"prenom,nom,telephone,email,iban\nElisa,Charbonnel,0671178544,elisa@x.fr,FR76123…\nNadia,Mecherfi,0649771315,nadia@x.fr,FR76456…"}</Text>
+            <Text style={[styles.helpBoxTitle, { marginTop: 14 }]}>Sans en-tête (legacy 3 cols)</Text>
             <Text style={styles.code}>Elisa,Charbonnel,0671178544{"\n"}Nadia,Mecherfi,0649771315</Text>
-            <Text style={[styles.helpBoxTitle, { marginTop: 14 }]}>TXT (barres verticales)</Text>
-            <Text style={styles.code}>Elisa|Charbonnel|0671178544{"\n"}Nadia|Mecherfi|0649771315</Text>
             <Text style={[styles.help, { marginTop: 12 }]}>
-              L&apos;ordre des colonnes est détecté automatiquement (le téléphone est reconnu par son format).
+              Toutes les colonnes deviennent utilisables comme placeholder dans le message :{" "}
+              <Text style={styles.tag}>{"{nom_colonne}"}</Text>.
             </Text>
           </View>
         )}
@@ -470,7 +598,7 @@ function ImportScreen({
         <TextInput
           value={raw}
           onChangeText={(t) => { setRaw(t); setFileName(""); }}
-          placeholder={"Elisa,Charbonnel,0671178544\nNadia,Mecherfi,0649771315"}
+          placeholder={"prenom,nom,telephone,email\nElisa,Charbonnel,0671178544,elisa@x.fr"}
           placeholderTextColor={C.mutedStrong}
           multiline
           textAlignVertical="top"
@@ -479,13 +607,29 @@ function ImportScreen({
         />
 
         {contacts.length > 0 && (
-          <View style={styles.previewBox}>
-            <Feather name="check-circle" size={16} color={C.imessage} />
-            <Text style={styles.previewBoxText}>
-              {contacts.length} contact{contacts.length > 1 ? "s" : ""} détecté
-              {contacts.length > 1 ? "s" : ""}
-            </Text>
-          </View>
+          <>
+            <View style={styles.previewBox}>
+              <Feather name="check-circle" size={16} color={C.imessage} />
+              <Text style={styles.previewBoxText}>
+                {contacts.length} contact{contacts.length > 1 ? "s" : ""} · {columns.length} colonne{columns.length > 1 ? "s" : ""}
+              </Text>
+            </View>
+
+            {/* Detected columns */}
+            <View style={styles.colsBox}>
+              <Text style={styles.colsTitle}>Colonnes détectées</Text>
+              <View style={styles.colsRow}>
+                {columns.map((col) => (
+                  <View key={col} style={styles.colChip}>
+                    <Text style={styles.colChipText}>{`{${col}}`}</Text>
+                  </View>
+                ))}
+              </View>
+              <Text style={styles.colsHelp}>
+                Tu pourras utiliser ces noms entre accolades dans ton message.
+              </Text>
+            </View>
+          </>
         )}
       </ScrollView>
 
@@ -493,7 +637,7 @@ function ImportScreen({
         <TouchableOpacity
           style={[styles.btnPrimary, !canContinue && { opacity: 0.35 }]}
           disabled={!canContinue}
-          onPress={() => onNext(contacts)}
+          onPress={() => onNext(contacts, columns)}
           testID="continue-to-template-btn"
         >
           <Text style={styles.btnPrimaryText}>Continuer  →</Text>
@@ -507,11 +651,13 @@ function ImportScreen({
 function TemplateScreen({
   template,
   contacts,
+  columns,
   onBack,
   onNext,
 }: {
   template: string;
   contacts: Contact[];
+  columns: string[];
   onBack: () => void;
   onNext: (t: string) => void;
 }) {
@@ -535,34 +681,41 @@ function TemplateScreen({
   const preview = first ? personalize(tpl, first) : tpl;
   const canSave = tpl.trim().length > 0;
 
+  // Use detected columns; fallback to keys from first contact if empty
+  const placeholders = useMemo(() => {
+    if (columns && columns.length > 0) return columns;
+    const set = new Set<string>();
+    contacts.forEach((c) => Object.keys(c.fields || {}).forEach((k) => set.add(k)));
+    return Array.from(set);
+  }, [columns, contacts]);
+
+  const previewName = first ? contactDisplayName(first).toUpperCase() : "";
+
   return (
     <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
       <TopBack title="" onBack={onBack} />
       <ScrollView contentContainerStyle={{ padding: 24, paddingBottom: 140 }}>
         <Text style={styles.h1}>Votre message</Text>
         <Text style={styles.help}>
-          Utilisez <Text style={styles.tag}>{"{prenom}"}</Text> et{" "}
-          <Text style={styles.tag}>{"{nom}"}</Text> — ils seront remplacés automatiquement pour chaque contact.
+          Tape une variable entre accolades — elle sera remplacée par la valeur de cette colonne pour chaque contact.
         </Text>
 
-        <View style={{ flexDirection: "row", gap: 8, marginTop: 16, marginBottom: 10 }}>
-          <TouchableOpacity
-            style={styles.pill}
-            onPress={() => insert("{prenom}")}
-            testID="insert-prenom-btn"
-          >
-            <Feather name="plus" size={12} color={C.primary} />
-            <Text style={styles.pillText}>{"{prenom}"}</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.pill}
-            onPress={() => insert("{nom}")}
-            testID="insert-nom-btn"
-          >
-            <Feather name="plus" size={12} color={C.primary} />
-            <Text style={styles.pillText}>{"{nom}"}</Text>
-          </TouchableOpacity>
-        </View>
+        {/* Dynamic placeholder pills */}
+        {placeholders.length > 0 && (
+          <View style={styles.pillsWrap}>
+            {placeholders.map((key) => (
+              <TouchableOpacity
+                key={key}
+                style={styles.pill}
+                onPress={() => insert(`{${key}}`)}
+                testID={`insert-${key}-btn`}
+              >
+                <Feather name="plus" size={12} color={C.primary} />
+                <Text style={styles.pillText}>{`{${key}}`}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        )}
 
         <TextInput
           ref={inputRef}
@@ -581,7 +734,7 @@ function TemplateScreen({
         {first ? (
           <View style={{ marginTop: 24 }}>
             <Text style={styles.sectionLabel}>
-              APERÇU POUR {(first.prenom + " " + first.nom).trim().toUpperCase()} :
+              APERÇU POUR {previewName} :
             </Text>
             <View style={styles.imessageBubble}>
               <Text style={styles.imessageText} testID="template-preview">
@@ -898,7 +1051,7 @@ function SendScreen({
             <Text style={styles.rapidHintText}>
               {isAndroidNative
                 ? (currentIdx !== null && state.contacts[currentIdx]
-                    ? `Envoi en cours : ${state.contacts[currentIdx].prenom} ${state.contacts[currentIdx].nom}${errorCount > 0 ? `  ·  ${errorCount} échec${errorCount > 1 ? "s" : ""}` : ""}`
+                    ? `Envoi en cours : ${contactDisplayName(state.contacts[currentIdx])}${errorCount > 0 ? `  ·  ${errorCount} échec${errorCount > 1 ? "s" : ""}` : ""}`
                     : "Envoi automatique en cours…")
                 : "Mode rapide actif. Envoyez le SMS dans Messages puis revenez dans Milord — le suivant s'ouvrira tout seul."}
             </Text>
@@ -925,7 +1078,7 @@ function SendScreen({
           return (
             <View key={i} style={styles.contactCard} testID={`contact-row-${i}`}>
               <Text style={styles.contactName} numberOfLines={1}>
-                {c.prenom} {c.nom}
+                {contactDisplayName(c)}
               </Text>
               <Text style={styles.contactPhone}>{c.telephone}</Text>
               <Text style={styles.contactMsg} numberOfLines={3}>
@@ -960,7 +1113,7 @@ function SendScreen({
                   <View style={{ flexDirection: "row", alignItems: "center" }}>
                     <Feather name="check-circle" size={14} color={C.imessage} />
                     <Text style={[styles.contactName, { marginLeft: 8, flex: 1 }]} numberOfLines={1}>
-                      {c.prenom} {c.nom}
+                      {contactDisplayName(c)}
                     </Text>
                     <TouchableOpacity
                       onPress={async () => {
@@ -1225,6 +1378,13 @@ const styles = StyleSheet.create({
   },
 
   // pills
+  pillsWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    marginTop: 16,
+    marginBottom: 10,
+  },
   pill: {
     flexDirection: "row",
     alignItems: "center",
@@ -1241,6 +1401,48 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     fontSize: 13,
     fontFamily: Platform.select({ web: "ui-monospace, monospace", default: "Courier" }),
+  },
+
+  // detected columns
+  colsBox: {
+    backgroundColor: C.surface,
+    borderRadius: 14,
+    padding: 14,
+    marginTop: 14,
+    borderWidth: 1,
+    borderColor: C.border,
+  },
+  colsTitle: {
+    color: C.text,
+    fontSize: 13,
+    fontWeight: "700",
+    fontFamily: FONT,
+    marginBottom: 10,
+  },
+  colsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  colChip: {
+    backgroundColor: C.bg,
+    borderWidth: 1,
+    borderColor: C.border,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  colChipText: {
+    color: C.primary,
+    fontSize: 12,
+    fontWeight: "600",
+    fontFamily: Platform.select({ web: "ui-monospace, monospace", default: "Courier" }),
+  },
+  colsHelp: {
+    color: C.muted,
+    fontSize: 11,
+    fontFamily: FONT,
+    marginTop: 10,
   },
 
   // preview
