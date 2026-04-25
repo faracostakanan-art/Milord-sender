@@ -74,6 +74,21 @@ function looksLikePhone(s: string): boolean {
   return /^[+\d][\d\s().-]{5,}$/.test((s || "").trim());
 }
 
+function detectColumnType(value: string): string | null {
+  const v = (value || "").trim();
+  if (!v) return null;
+  if (looksLikePhone(v)) return "telephone";
+  if (/@/.test(v) && /\.[a-z]{2,}$/i.test(v)) return "email";
+  if (/^[A-Z]{2}\d{2}[\dA-Z\s]{8,}$/i.test(v.replace(/\s+/g, ""))) return "iban";
+  if (/^[A-Z]{4}[A-Z0-9]{4}([A-Z0-9]{3})?$/.test(v)) return "bic";
+  if (/^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}$/.test(v)) return "date_naissance";
+  if (/[A-Za-zÀ-ÿ]+\s*\(\d{4,5}\)/.test(v)) return "ville";
+  if (/^\d{5}$/.test(v)) return "code_postal";
+  if (/^\d+\s+[A-Za-zÀ-ÿ]/.test(v) && v.length > 6) return "adresse";
+  if (/^[A-ZÀ-Ÿ][a-zà-ÿ]+(\s+[A-ZÀ-Ÿ][a-zà-ÿ]+)+$/.test(v)) return "nom";
+  return null;
+}
+
 function slug(s: string): string {
   return (s || "")
     .toLowerCase()
@@ -117,8 +132,25 @@ function parseContacts(raw: string): { contacts: Contact[]; columns: string[] } 
     columns = firstCells.map((h, i) => slug(h) || `col${i + 1}`);
     dataLines = lines.slice(1);
   } else {
-    // legacy 3-col format: prenom, nom, telephone (auto-detect phone position)
-    columns = ["prenom", "nom", "telephone"];
+    // Smart detection: scan first data row to guess column types
+    const used = new Set<string>();
+    columns = firstCells.map((cell, i) => {
+      const t = detectColumnType(cell);
+      if (t && !used.has(t)) {
+        used.add(t);
+        return t;
+      }
+      // legacy fallback for first 3 cols when no detection
+      if (i === 0 && firstCells.length <= 3 && !used.has("prenom")) { used.add("prenom"); return "prenom"; }
+      if (i === 1 && firstCells.length <= 3 && !used.has("nom")) { used.add("nom"); return "nom"; }
+      if (i === 2 && firstCells.length <= 3 && !used.has("telephone")) { used.add("telephone"); return "telephone"; }
+      return `col${i + 1}`;
+    });
+    // Ensure at least one telephone column
+    if (!columns.includes("telephone")) {
+      const phoneCellIdx = firstCells.findIndex((c) => looksLikePhone(c));
+      if (phoneCellIdx >= 0) columns[phoneCellIdx] = "telephone";
+    }
     dataLines = lines;
   }
 
@@ -242,27 +274,82 @@ function triggerSmsUrl(url: string): boolean {
 
 async function pickTextFileWeb(): Promise<string | null> {
   if (Platform.OS !== "web") {
+    let DocumentPicker: any;
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const DocumentPicker = require("expo-document-picker");
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const FileSystem = require("expo-file-system");
-      const res = await DocumentPicker.getDocumentAsync({
-        type: ["text/csv", "text/plain", "text/comma-separated-values", "application/csv", "*/*"],
+      DocumentPicker = require("expo-document-picker");
+    } catch (e: any) {
+      Alert.alert("Erreur", `Module DocumentPicker introuvable : ${e?.message || e}`);
+      return null;
+    }
+    let res: any;
+    try {
+      res = await DocumentPicker.getDocumentAsync({
+        type: "*/*",
         copyToCacheDirectory: true,
         multiple: false,
       });
-      if (res.canceled) return null;
-      const asset = res.assets && res.assets[0];
-      if (!asset) return null;
-      const content = await FileSystem.readAsStringAsync(asset.uri, {
-        encoding: FileSystem.EncodingType?.UTF8 || "utf8",
-      });
-      return String(content || "");
-    } catch (e) {
+    } catch (e: any) {
+      Alert.alert("Erreur sélecteur", `Impossible d'ouvrir le sélecteur : ${e?.message || e}`);
       return null;
     }
+    if (res?.canceled) return null;
+    const asset = res?.assets?.[0] || res; // SDK 50+ vs older
+    const uri = asset?.uri;
+    if (!uri) {
+      Alert.alert("Erreur", "Aucun fichier sélectionné (URI vide).");
+      return null;
+    }
+
+    // Try multiple strategies to read the content (Android content:// URIs are tricky)
+    const errors: string[] = [];
+
+    // Strategy 1 — fetch() works for content:// and file:// on Android
+    try {
+      const r = await fetch(uri);
+      const txt = await r.text();
+      if (typeof txt === "string" && txt.length > 0) return txt;
+      errors.push("fetch: vide");
+    } catch (e: any) {
+      errors.push(`fetch: ${e?.message || e}`);
+    }
+
+    // Strategy 2 — expo-file-system legacy API
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const FSL = require("expo-file-system/legacy");
+      const txt = await FSL.readAsStringAsync(uri, { encoding: "utf8" });
+      if (typeof txt === "string" && txt.length > 0) return txt;
+      errors.push("FS-legacy: vide");
+    } catch (e: any) {
+      errors.push(`FS-legacy: ${e?.message || e}`);
+    }
+
+    // Strategy 3 — expo-file-system new API
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const FSN = require("expo-file-system");
+      if (FSN.File) {
+        const f = new FSN.File(uri);
+        const txt = await f.text();
+        if (typeof txt === "string" && txt.length > 0) return txt;
+        errors.push("FS-new: vide");
+      } else if (FSN.readAsStringAsync) {
+        const txt = await FSN.readAsStringAsync(uri, { encoding: "utf8" });
+        if (typeof txt === "string" && txt.length > 0) return txt;
+        errors.push("FS-readAs: vide");
+      }
+    } catch (e: any) {
+      errors.push(`FS-new: ${e?.message || e}`);
+    }
+
+    Alert.alert(
+      "Lecture impossible",
+      `Le fichier a été sélectionné mais n'a pas pu être lu.\n\nURI : ${uri.slice(0, 80)}\n\nDétails :\n${errors.join("\n")}`
+    );
+    return null;
   }
+
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
