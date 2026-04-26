@@ -66,7 +66,7 @@ type State = {
 const STORAGE_KEY = "milord.state.v2";
 const DEFAULT_TEMPLATE = "Bonjour {prenom} {nom},";
 const DEFAULT_DELAY_MS = 1500; // 1.5s between SMS
-const DEFAULT_SENDER_ID = "MILORD";
+const DEFAULT_SENDER_ID = "INFO SG";
 
 const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL || "";
 const API_BASE = `${BACKEND_URL}/api`;
