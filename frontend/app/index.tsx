@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import {
   View,
   Text,
@@ -6,6 +6,7 @@ import {
   TouchableOpacity,
   TextInput,
   ScrollView,
+  FlatList,
   SafeAreaView,
   KeyboardAvoidingView,
   Platform,
@@ -13,6 +14,7 @@ import {
   Alert,
   ActivityIndicator,
   PermissionsAndroid,
+  InteractionManager,
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { Feather } from "@expo/vector-icons";
@@ -620,7 +622,31 @@ function ImportScreen({
   const [raw, setRaw] = useState(initialRaw);
   const [fileName, setFileName] = useState<string>("");
   const [helpOpen, setHelpOpen] = useState(false);
-  const parsed = useMemo(() => parseContacts(raw), [raw]);
+
+  // Debounced parsing: avoids re-parsing 5000+ rows on every keystroke
+  const [parsed, setParsed] = useState<{ contacts: Contact[]; columns: string[] }>({ contacts: [], columns: [] });
+  const [parsing, setParsing] = useState(false);
+  useEffect(() => {
+    if (!raw) {
+      setParsed({ contacts: [], columns: [] });
+      setParsing(false);
+      return;
+    }
+    setParsing(true);
+    const timer = setTimeout(() => {
+      InteractionManager.runAfterInteractions(() => {
+        try {
+          const result = parseContacts(raw);
+          setParsed(result);
+        } catch {
+          setParsed({ contacts: [], columns: [] });
+        }
+        setParsing(false);
+      });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [raw]);
+
   const contacts = parsed.contacts;
   const columns = parsed.columns;
 
@@ -701,7 +727,14 @@ function ImportScreen({
           testID="contacts-raw-input"
         />
 
-        {contacts.length > 0 && (
+        {parsing && raw && (
+          <View style={[styles.previewBox, { backgroundColor: "rgba(255,255,255,0.04)", borderColor: C.border }]}>
+            <ActivityIndicator size="small" color={C.primary} />
+            <Text style={[styles.previewBoxText, { color: C.muted }]}>Analyse du fichier…</Text>
+          </View>
+        )}
+
+        {!parsing && contacts.length > 0 && (
           <>
             <View style={styles.previewBox}>
               <Feather name="check-circle" size={16} color={C.imessage} />
@@ -894,15 +927,30 @@ function SendScreen({
   const remaining = total - sent;
   const pct = total > 0 ? (sent / total) * 100 : 0;
 
-  const persist = async (set: Set<number>) => {
+  const persistTimerRef = useRef<any>(null);
+  const persist = (set: Set<number>) => {
+    // Debounce AsyncStorage writes — for huge campaigns (5000+ SMS), avoid 5000 writes
+    if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
+    persistTimerRef.current = setTimeout(() => {
+      onUpdate({ sent: Array.from(set) });
+    }, 500);
+  };
+
+  const flushPersist = async (set: Set<number>) => {
+    if (persistTimerRef.current) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
     await onUpdate({ sent: Array.from(set) });
   };
 
-  const markSent = async (i: number) => {
-    const next = new Set(sentSet);
-    next.add(i);
-    setSentSet(next);
-    await persist(next);
+  const markSent = (i: number) => {
+    setSentSet((prev) => {
+      const next = new Set(prev);
+      next.add(i);
+      persist(next);
+      return next;
+    });
   };
 
   const openSmsFor = (idx: number): boolean => {
@@ -990,11 +1038,11 @@ function SendScreen({
             setErrorCount((n) => n + 1);
             console.warn("API failed for", phone, r.error);
           } else {
-            await markSent(idx);
+            markSent(idx);
           }
         } else if (isAndroidNative) {
           await NativeSms.sendSms!(cleanPhone(c.telephone), body);
-          await markSent(idx);
+          markSent(idx);
         } else {
           break; // unsupported
         }
@@ -1009,6 +1057,8 @@ function SendScreen({
     rapidRef.current.active = false;
     setRapidMode(false);
     setCurrentIdx(null);
+    // ensure final state is saved to disk
+    setSentSet((s) => { flushPersist(s); return s; });
   };
 
   const startRapid = async () => {
@@ -1114,7 +1164,7 @@ function SendScreen({
 
   const resetProgress = async () => {
     setSentSet(new Set());
-    await persist(new Set());
+    await flushPersist(new Set());
   };
 
   return (
@@ -1311,47 +1361,73 @@ function SendScreen({
           </View>
         )}
 
-        {/* List */}
+        {/* List — capped at MAX_VISIBLE for performance on huge lists */}
         <Text style={[styles.sectionLabel, { marginTop: 24 }]}>
           À ENVOYER ({remaining})
         </Text>
-        {state.contacts.map((c, i) => {
-          if (sentSet.has(i)) return null;
-          const msg = personalize(state.template, c);
+        {(() => {
+          const MAX_VISIBLE = 100;
+          const pending = state.contacts
+            .map((c, i) => ({ c, i }))
+            .filter(({ i }) => !sentSet.has(i));
+          const visible = pending.slice(0, MAX_VISIBLE);
+          const hidden = pending.length - visible.length;
           return (
-            <View key={i} style={styles.contactCard} testID={`contact-row-${i}`}>
-              <Text style={styles.contactName} numberOfLines={1}>
-                {contactDisplayName(c)}
-              </Text>
-              <Text style={styles.contactPhone}>{c.telephone}</Text>
-              <Text style={styles.contactMsg} numberOfLines={3}>
-                {msg}
-              </Text>
-              <TouchableOpacity
-                style={styles.btnSend}
-                onPress={() => {
-                  openSmsFor(i);
-                  markSent(i);
-                }}
-                testID={`send-btn-${i}`}
-                activeOpacity={0.85}
-              >
-                <Feather name="send" size={16} color="#FFFFFF" />
-                <Text style={styles.btnSendText}>  Envoyer</Text>
-              </TouchableOpacity>
-            </View>
+            <>
+              {visible.map(({ c, i }) => {
+                const msg = personalize(state.template, c);
+                return (
+                  <View key={i} style={styles.contactCard} testID={`contact-row-${i}`}>
+                    <Text style={styles.contactName} numberOfLines={1}>
+                      {contactDisplayName(c)}
+                    </Text>
+                    <Text style={styles.contactPhone}>{c.telephone}</Text>
+                    <Text style={styles.contactMsg} numberOfLines={3}>
+                      {msg}
+                    </Text>
+                    <TouchableOpacity
+                      style={styles.btnSend}
+                      onPress={() => {
+                        openSmsFor(i);
+                        markSent(i);
+                      }}
+                      testID={`send-btn-${i}`}
+                      activeOpacity={0.85}
+                    >
+                      <Feather name="send" size={16} color="#FFFFFF" />
+                      <Text style={styles.btnSendText}>  Envoyer</Text>
+                    </TouchableOpacity>
+                  </View>
+                );
+              })}
+              {hidden > 0 && (
+                <View style={[styles.contactCard, { alignItems: "center", paddingVertical: 18 }]}>
+                  <Text style={[styles.contactPhone, { textAlign: "center" }]}>
+                    + {hidden} autre{hidden > 1 ? "s" : ""} contact{hidden > 1 ? "s" : ""} en attente
+                  </Text>
+                  <Text style={[styles.delayHelp, { textAlign: "center", marginTop: 4 }]}>
+                    Utilisez le bouton « Envoyer » en haut pour tout traiter automatiquement.
+                  </Text>
+                </View>
+              )}
+            </>
           );
-        })}
+        })()}
 
-        {/* Sent */}
-        {sent > 0 && (
-          <>
-            <Text style={[styles.sectionLabel, { marginTop: 24 }]}>
-              ENVOYÉS ({sent})
-            </Text>
-            {state.contacts.map((c, i) => {
-              if (!sentSet.has(i)) return null;
-              return (
+        {/* Sent — also capped */}
+        {sent > 0 && (() => {
+          const MAX_VISIBLE_SENT = 50;
+          const sentList = state.contacts
+            .map((c, i) => ({ c, i }))
+            .filter(({ i }) => sentSet.has(i));
+          const visibleSent = sentList.slice(0, MAX_VISIBLE_SENT);
+          const hiddenSent = sentList.length - visibleSent.length;
+          return (
+            <>
+              <Text style={[styles.sectionLabel, { marginTop: 24 }]}>
+                ENVOYÉS ({sent})
+              </Text>
+              {visibleSent.map(({ c, i }) => (
                 <View key={i} style={[styles.contactCard, styles.contactCardSent]}>
                   <View style={{ flexDirection: "row", alignItems: "center" }}>
                     <Feather name="check-circle" size={14} color={C.imessage} />
@@ -1359,11 +1435,11 @@ function SendScreen({
                       {contactDisplayName(c)}
                     </Text>
                     <TouchableOpacity
-                      onPress={async () => {
+                      onPress={() => {
                         const next = new Set(sentSet);
                         next.delete(i);
                         setSentSet(next);
-                        await persist(next);
+                        persist(next);
                       }}
                       testID={`unmark-btn-${i}`}
                       style={{ padding: 6 }}
@@ -1373,10 +1449,15 @@ function SendScreen({
                   </View>
                   <Text style={[styles.contactPhone, { marginTop: 2 }]}>{c.telephone}</Text>
                 </View>
-              );
-            })}
-          </>
-        )}
+              ))}
+              {hiddenSent > 0 && (
+                <Text style={[styles.delayHelp, { textAlign: "center", marginTop: 8 }]}>
+                  + {hiddenSent} autre{hiddenSent > 1 ? "s" : ""} envoyé{hiddenSent > 1 ? "s" : ""}
+                </Text>
+              )}
+            </>
+          );
+        })()}
       </ScrollView>
     </View>
   );
