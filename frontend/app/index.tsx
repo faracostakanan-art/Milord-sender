@@ -59,8 +59,8 @@ type State = {
   template: string;
   sent: number[]; // indices of sent contacts
   columns?: string[]; // detected column names
-  sendMode?: "sim" | "infobip"; // 'sim' = SIM card auto-send, 'infobip' = API SMS with custom sender
-  senderId?: string; // alphanumeric sender, used in infobip mode
+  sendMode?: "sim" | "infobip" | "ovh"; // SIM card / Infobip API / OVH API
+  senderId?: string; // alphanumeric sender used in API modes
 };
 
 const STORAGE_KEY = "milord.state.v2";
@@ -874,7 +874,7 @@ function SendScreen({
   const [delayMs, setDelayMs] = useState(DEFAULT_DELAY_MS);
   const [errorCount, setErrorCount] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
-  const [sendMode, setSendMode] = useState<"sim" | "infobip">(state.sendMode || "sim");
+  const [sendMode, setSendMode] = useState<"sim" | "infobip" | "ovh">(state.sendMode || "sim");
   const [senderId, setSenderId] = useState(state.senderId || DEFAULT_SENDER_ID);
   const rapidRef = useRef({ active: false, queue: [] as number[] });
 
@@ -886,6 +886,8 @@ function SendScreen({
 
   const isAndroidNative = Platform.OS === "android" && !!NativeSms.sendSms;
   const isInfobipMode = sendMode === "infobip";
+  const isOvhMode = sendMode === "ovh";
+  const isApiMode = isInfobipMode || isOvhMode;
 
   const total = state.contacts.length;
   const sent = sentSet.size;
@@ -951,13 +953,18 @@ function SendScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.contacts, state.template, sentSet]);
 
-  // Send SMS through Infobip backend API
-  const sendViaInfobip = async (phone: string, text: string): Promise<{ ok: boolean; error?: string }> => {
+  // Send SMS through API backend (Infobip or OVH)
+  const sendViaApi = async (phone: string, text: string): Promise<{ ok: boolean; error?: string }> => {
     try {
       const res = await fetch(`${API_BASE}/sms/send`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ to: phone, text, sender: senderId || DEFAULT_SENDER_ID }),
+        body: JSON.stringify({
+          to: phone,
+          text,
+          sender: senderId || DEFAULT_SENDER_ID,
+          provider: isOvhMode ? "ovh" : "infobip",
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.success) return { ok: true };
@@ -967,7 +974,7 @@ function SendScreen({
     }
   };
 
-  // Unified send loop — works for both Android-native (SIM) and Infobip (API) modes
+  // Unified send loop — works for SIM-native (Android) and API modes (Infobip/OVH)
   const runSendLoop = async (queue: number[]) => {
     for (const idx of queue) {
       if (!rapidRef.current.active) break;
@@ -976,12 +983,12 @@ function SendScreen({
       const body = personalize(state.template, c);
       setCurrentIdx(idx);
       try {
-        if (isInfobipMode) {
+        if (isApiMode) {
           const phone = cleanPhone(c.telephone);
-          const r = await sendViaInfobip(phone, body);
+          const r = await sendViaApi(phone, body);
           if (!r.ok) {
             setErrorCount((n) => n + 1);
-            console.warn("Infobip failed for", phone, r.error);
+            console.warn("API failed for", phone, r.error);
           } else {
             await markSent(idx);
           }
@@ -989,7 +996,7 @@ function SendScreen({
           await NativeSms.sendSms!(cleanPhone(c.telephone), body);
           await markSent(idx);
         } else {
-          break; // unsupported on this platform / mode
+          break; // unsupported
         }
       } catch (e: any) {
         setErrorCount((n) => n + 1);
@@ -1014,15 +1021,17 @@ function SendScreen({
       return;
     }
 
-    // ---------- INFOBIP API mode (works on every platform) ----------
-    if (isInfobipMode) {
+    // ---------- API mode (Infobip or OVH) — works on every platform ----------
+    if (isApiMode) {
       const cleanedSender = (senderId || "").trim();
-      if (!cleanedSender) {
-        Alert.alert("Sender ID manquant", "Configurez un sender ID (ex : MILORD) dans les paramètres.");
+      if (isInfobipMode && !cleanedSender) {
+        Alert.alert("Sender ID manquant", "Configurez un sender ID (ex : INFO SG) dans les paramètres.");
         return;
       }
+      const providerLabel = isInfobipMode ? "Infobip" : "OVH";
       const minutes = Math.ceil((queue.length * delayMs) / 60000);
-      const confirmMsg = `${queue.length} SMS via API Infobip\n\nExpéditeur affiché : ${cleanedSender}\n⏱ Délai entre chaque : ${(delayMs / 1000).toFixed(1)}s\n⏳ Durée estimée : ~${minutes} min\n\n💰 Chaque SMS sera facturé sur ton compte Infobip.`;
+      const senderLine = cleanedSender ? `Expéditeur affiché : ${cleanedSender}` : "Expéditeur : numéro court automatique OVH";
+      const confirmMsg = `${queue.length} SMS via API ${providerLabel}\n\n${senderLine}\n⏱ Délai entre chaque : ${(delayMs / 1000).toFixed(1)}s\n⏳ Durée estimée : ~${minutes} min\n\n💰 Chaque SMS sera facturé sur ton compte ${providerLabel}.`;
       const go = () => {
         setErrorCount(0);
         rapidRef.current.active = true;
@@ -1032,7 +1041,7 @@ function SendScreen({
       if (Platform.OS === "web") {
         if (window.confirm(confirmMsg)) go();
       } else {
-        Alert.alert("Envoi automatique (Infobip)", confirmMsg, [
+        Alert.alert(`Envoi automatique (${providerLabel})`, confirmMsg, [
           { text: "Annuler", style: "cancel" },
           { text: "Démarrer", onPress: go },
         ]);
@@ -1168,7 +1177,7 @@ function SendScreen({
             >
               <Feather name="smartphone" size={14} color={sendMode === "sim" ? C.primary : C.muted} />
               <Text style={[styles.modeChipText, sendMode === "sim" && styles.modeChipTextActive]}>
-                Carte SIM
+                SIM
               </Text>
             </TouchableOpacity>
             <TouchableOpacity
@@ -1178,27 +1187,41 @@ function SendScreen({
             >
               <Feather name="globe" size={14} color={sendMode === "infobip" ? C.primary : C.muted} />
               <Text style={[styles.modeChipText, sendMode === "infobip" && styles.modeChipTextActive]}>
-                API Infobip
+                Infobip
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.modeChip, sendMode === "ovh" && styles.modeChipActive]}
+              onPress={() => setSendMode("ovh")}
+              testID="mode-ovh-btn"
+            >
+              <Feather name="cloud" size={14} color={sendMode === "ovh" ? C.primary : C.muted} />
+              <Text style={[styles.modeChipText, sendMode === "ovh" && styles.modeChipTextActive]}>
+                OVH
               </Text>
             </TouchableOpacity>
           </View>
 
           {showSettings && (
             <View style={{ marginTop: 14 }}>
-              {isInfobipMode && (
+              {isApiMode && (
                 <>
-                  <Text style={[styles.delayLabel, { marginTop: 4 }]}>Sender ID (3-11 caractères)</Text>
+                  <Text style={[styles.delayLabel, { marginTop: 4 }]}>
+                    Sender ID {isOvhMode ? "(optionnel)" : "(3-11 caractères)"}
+                  </Text>
                   <TextInput
                     value={senderId}
                     onChangeText={(t) => setSenderId(t.replace(/[^A-Za-z0-9 _-]/g, "").slice(0, 11))}
-                    placeholder="MILORD"
+                    placeholder={isOvhMode ? "vide = numéro court auto" : "INFO SG"}
                     placeholderTextColor={C.mutedStrong}
                     style={[styles.input, { marginTop: 6, minHeight: 44 }]}
                     autoCapitalize="characters"
                     testID="sender-id-input"
                   />
                   <Text style={styles.delayHelp}>
-                    Nom affiché aux destinataires (ex : MILORD, INFO). Pas d&apos;espaces / accents.
+                    {isOvhMode
+                      ? "Doit être créé sur ovh.com/manager/sms/ → Senders. Si vide, OVH utilise un numéro court automatique."
+                      : "Nom affiché aux destinataires (ex : INFO SG, MILORD)."}
                   </Text>
                 </>
               )}
@@ -1219,9 +1242,11 @@ function SendScreen({
                 ))}
               </View>
               <Text style={styles.delayHelp}>
-                {isInfobipMode
-                  ? "Délai recommandé : 1s minimum pour rester sous le rate-limit Infobip."
-                  : "Recommandé : 1,5s pour éviter le blocage opérateur (anti-spam)."}
+                {isOvhMode
+                  ? "Délai recommandé : 1s minimum pour respecter les rate-limits OVH."
+                  : isInfobipMode
+                    ? "Délai recommandé : 1s minimum pour rester sous le rate-limit Infobip."
+                    : "Recommandé : 1,5s pour éviter le blocage opérateur (anti-spam)."}
               </Text>
             </View>
           )}
@@ -1246,8 +1271,8 @@ function SendScreen({
               activeOpacity={0.85}
             >
               <Text style={styles.btnPrimaryText}>
-                {isInfobipMode
-                  ? `⚡  Envoyer ${remaining} SMS via ${senderId || "API"}`
+                {isApiMode
+                  ? `⚡  Envoyer ${remaining} SMS via ${isOvhMode ? "OVH" : (senderId || "API")}`
                   : isAndroidNative
                     ? `⚡  Envoyer les ${remaining} SMS automatiquement`
                     : `⚡  Envoyer les ${remaining} SMS (mode rapide)`}
@@ -1261,7 +1286,7 @@ function SendScreen({
           <View style={styles.rapidHint}>
             <Feather name="zap" size={14} color={C.primary} />
             <Text style={styles.rapidHintText}>
-              {(isInfobipMode || isAndroidNative)
+              {(isApiMode || isAndroidNative)
                 ? (currentIdx !== null && state.contacts[currentIdx]
                     ? `Envoi en cours : ${contactDisplayName(state.contacts[currentIdx])}${errorCount > 0 ? `  ·  ${errorCount} échec${errorCount > 1 ? "s" : ""}` : ""}`
                     : "Envoi automatique en cours…")
@@ -1272,14 +1297,16 @@ function SendScreen({
 
         {/* Mode info badge */}
         {!rapidMode && remaining > 0 && (
-          <View style={[styles.autoBadge, isInfobipMode && { backgroundColor: C.primaryDim, borderColor: C.primary }]}>
-            <Feather name="zap" size={14} color={isInfobipMode ? C.primary : C.imessage} />
-            <Text style={[styles.autoBadgeText, isInfobipMode && { color: C.primary }]}>
+          <View style={[styles.autoBadge, isApiMode && { backgroundColor: C.primaryDim, borderColor: C.primary }]}>
+            <Feather name="zap" size={14} color={isApiMode ? C.primary : C.imessage} />
+            <Text style={[styles.autoBadgeText, isApiMode && { color: C.primary }]}>
               {isInfobipMode
                 ? `Envoi via API Infobip · expéditeur : ${senderId || "—"}`
-                : isAndroidNative
-                  ? "Envoi 100% automatique via ta carte SIM"
-                  : "Envoi semi-automatique (1 tap par SMS)"}
+                : isOvhMode
+                  ? `Envoi via API OVH · expéditeur : ${senderId || "numéro court auto"}`
+                  : isAndroidNative
+                    ? "Envoi 100% automatique via ta carte SIM"
+                    : "Envoi semi-automatique (1 tap par SMS)"}
             </Text>
           </View>
         )}
