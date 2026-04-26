@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from typing import List, Optional
 import uuid
 from datetime import datetime, timezone
+import httpx
 
 
 ROOT_DIR = Path(__file__).parent
@@ -135,6 +136,99 @@ async def delete_template(template_id: str):
     if res.deleted_count == 0:
         raise HTTPException(404, "Template not found")
     return {"ok": True}
+
+
+# ---------- SMS via Infobip ----------
+INFOBIP_BASE_URL = os.environ.get("INFOBIP_BASE_URL", "").strip()
+INFOBIP_API_KEY = os.environ.get("INFOBIP_API_KEY", "").strip()
+
+
+class SmsSendRequest(BaseModel):
+    to: str
+    text: str
+    sender: str = "MILORD"
+
+
+class SmsSendResponse(BaseModel):
+    success: bool
+    message_id: Optional[str] = None
+    bulk_id: Optional[str] = None
+    status: Optional[str] = None
+    error: Optional[str] = None
+
+
+@api_router.post("/sms/send", response_model=SmsSendResponse)
+async def sms_send(payload: SmsSendRequest):
+    if not INFOBIP_BASE_URL or not INFOBIP_API_KEY:
+        raise HTTPException(500, "Infobip non configuré sur le serveur.")
+
+    to = (payload.to or "").strip().replace(" ", "")
+    if not to:
+        return SmsSendResponse(success=False, error="Numéro vide")
+    text = payload.text or ""
+    sender = (payload.sender or "MILORD").strip()[:11]
+
+    url = f"https://{INFOBIP_BASE_URL}/sms/2/text/advanced"
+    headers = {
+        "Authorization": f"App {INFOBIP_API_KEY}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    body = {
+        "messages": [
+            {
+                "destinations": [{"to": to}],
+                "from": sender,
+                "text": text,
+            }
+        ]
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(url, json=body, headers=headers)
+        data = {}
+        try:
+            data = resp.json()
+        except Exception:
+            data = {"raw": resp.text}
+
+        if resp.status_code == 200:
+            messages = data.get("messages") or []
+            first = messages[0] if messages else {}
+            status_obj = first.get("status") or {}
+            status_name = status_obj.get("name") or status_obj.get("groupName") or "ACCEPTED"
+            ok_groups = {"ACCEPTED", "PENDING", "DELIVERED"}
+            success = (status_obj.get("groupName") in ok_groups) or (status_name in ok_groups)
+            return SmsSendResponse(
+                success=bool(success),
+                message_id=first.get("messageId"),
+                bulk_id=data.get("bulkId"),
+                status=status_name,
+                error=None if success else status_obj.get("description"),
+            )
+
+        if resp.status_code == 401:
+            return SmsSendResponse(success=False, error="Authentification Infobip refusée (clé invalide).")
+        if resp.status_code == 400:
+            req_err = (data.get("requestError") or {}).get("serviceException") or {}
+            msg = req_err.get("text") or "Requête invalide"
+            return SmsSendResponse(success=False, error=msg)
+
+        return SmsSendResponse(success=False, error=f"Infobip HTTP {resp.status_code}")
+    except httpx.TimeoutException:
+        return SmsSendResponse(success=False, error="Délai dépassé (Infobip).")
+    except Exception as e:
+        return SmsSendResponse(success=False, error=f"Erreur réseau : {e.__class__.__name__}")
+
+
+@api_router.get("/sms/status")
+async def sms_status():
+    """Quick check that Infobip credentials are configured (no actual call)."""
+    return {
+        "configured": bool(INFOBIP_BASE_URL and INFOBIP_API_KEY),
+        "base_url": INFOBIP_BASE_URL[:18] + "..." if INFOBIP_BASE_URL else "",
+    }
 
 
 app.include_router(api_router)

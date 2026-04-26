@@ -59,11 +59,17 @@ type State = {
   template: string;
   sent: number[]; // indices of sent contacts
   columns?: string[]; // detected column names
+  sendMode?: "sim" | "infobip"; // 'sim' = SIM card auto-send, 'infobip' = API SMS with custom sender
+  senderId?: string; // alphanumeric sender, used in infobip mode
 };
 
 const STORAGE_KEY = "milord.state.v2";
 const DEFAULT_TEMPLATE = "Bonjour {prenom} {nom},";
 const DEFAULT_DELAY_MS = 1500; // 1.5s between SMS
+const DEFAULT_SENDER_ID = "MILORD";
+
+const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL || "";
+const API_BASE = `${BACKEND_URL}/api`;
 
 const PHONE_HINTS = [
   "telephone", "tel", "phone", "mobile", "portable",
@@ -398,6 +404,8 @@ export default function App() {
             template: parsed.template || DEFAULT_TEMPLATE,
             sent: parsed.sent || [],
             columns: parsed.columns || [],
+            sendMode: parsed.sendMode || "sim",
+            senderId: parsed.senderId || DEFAULT_SENDER_ID,
           });
         } catch {}
       }
@@ -865,9 +873,19 @@ function SendScreen({
   const [currentIdx, setCurrentIdx] = useState<number | null>(null);
   const [delayMs, setDelayMs] = useState(DEFAULT_DELAY_MS);
   const [errorCount, setErrorCount] = useState(0);
+  const [showSettings, setShowSettings] = useState(false);
+  const [sendMode, setSendMode] = useState<"sim" | "infobip">(state.sendMode || "sim");
+  const [senderId, setSenderId] = useState(state.senderId || DEFAULT_SENDER_ID);
   const rapidRef = useRef({ active: false, queue: [] as number[] });
 
+  // Persist mode + sender preferences whenever they change
+  useEffect(() => {
+    onUpdate({ sendMode, senderId });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sendMode, senderId]);
+
   const isAndroidNative = Platform.OS === "android" && !!NativeSms.sendSms;
+  const isInfobipMode = sendMode === "infobip";
 
   const total = state.contacts.length;
   const sent = sentSet.size;
@@ -933,8 +951,24 @@ function SendScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.contacts, state.template, sentSet]);
 
-  // Android native automatic send loop with delay
-  const runAndroidLoop = async (queue: number[]) => {
+  // Send SMS through Infobip backend API
+  const sendViaInfobip = async (phone: string, text: string): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(`${API_BASE}/sms/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ to: phone, text, sender: senderId || DEFAULT_SENDER_ID }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) return { ok: true };
+      return { ok: false, error: data?.error || `HTTP ${res.status}` };
+    } catch (e: any) {
+      return { ok: false, error: e?.message || "Erreur réseau" };
+    }
+  };
+
+  // Unified send loop — works for both Android-native (SIM) and Infobip (API) modes
+  const runSendLoop = async (queue: number[]) => {
     for (const idx of queue) {
       if (!rapidRef.current.active) break;
       const c = state.contacts[idx];
@@ -942,14 +976,25 @@ function SendScreen({
       const body = personalize(state.template, c);
       setCurrentIdx(idx);
       try {
-        await NativeSms.sendSms!(cleanPhone(c.telephone), body);
-        await markSent(idx);
+        if (isInfobipMode) {
+          const phone = cleanPhone(c.telephone);
+          const r = await sendViaInfobip(phone, body);
+          if (!r.ok) {
+            setErrorCount((n) => n + 1);
+            console.warn("Infobip failed for", phone, r.error);
+          } else {
+            await markSent(idx);
+          }
+        } else if (isAndroidNative) {
+          await NativeSms.sendSms!(cleanPhone(c.telephone), body);
+          await markSent(idx);
+        } else {
+          break; // unsupported on this platform / mode
+        }
       } catch (e: any) {
         setErrorCount((n) => n + 1);
-        // Keep going on error, but log it
-        console.warn("SMS failed for", c.telephone, e?.message || e);
+        console.warn("Send failed for", c.telephone, e?.message || e);
       }
-      // Delay between SMS
       if (rapidRef.current.active) {
         await new Promise((r) => setTimeout(r, delayMs));
       }
@@ -969,6 +1014,33 @@ function SendScreen({
       return;
     }
 
+    // ---------- INFOBIP API mode (works on every platform) ----------
+    if (isInfobipMode) {
+      const cleanedSender = (senderId || "").trim();
+      if (!cleanedSender) {
+        Alert.alert("Sender ID manquant", "Configurez un sender ID (ex : MILORD) dans les paramètres.");
+        return;
+      }
+      const minutes = Math.ceil((queue.length * delayMs) / 60000);
+      const confirmMsg = `${queue.length} SMS via API Infobip\n\nExpéditeur affiché : ${cleanedSender}\n⏱ Délai entre chaque : ${(delayMs / 1000).toFixed(1)}s\n⏳ Durée estimée : ~${minutes} min\n\n💰 Chaque SMS sera facturé sur ton compte Infobip.`;
+      const go = () => {
+        setErrorCount(0);
+        rapidRef.current.active = true;
+        setRapidMode(true);
+        runSendLoop(queue);
+      };
+      if (Platform.OS === "web") {
+        if (window.confirm(confirmMsg)) go();
+      } else {
+        Alert.alert("Envoi automatique (Infobip)", confirmMsg, [
+          { text: "Annuler", style: "cancel" },
+          { text: "Démarrer", onPress: go },
+        ]);
+      }
+      return;
+    }
+
+    // ---------- Android-native (SIM) mode ----------
     if (isAndroidNative) {
       const ok = await requestAndroidPermission();
       if (!ok) {
@@ -990,7 +1062,7 @@ function SendScreen({
               setErrorCount(0);
               rapidRef.current.active = true;
               setRapidMode(true);
-              runAndroidLoop(queue);
+              runSendLoop(queue);
             },
           },
         ]
@@ -998,13 +1070,13 @@ function SendScreen({
       return;
     }
 
-    // Web / iOS fallback (semi-automatic)
+    // Web / iOS fallback (semi-automatic — opens Messages)
     const confirmMsg =
       `Mode rapide : ${queue.length} SMS à envoyer.\n\n` +
       `⚠️ Cette plateforme ne permet pas l'envoi 100% automatique. ` +
       `Pour chaque SMS :\n1. Tapez sur "Envoyer" dans Messages\n2. Revenez dans Milord\n` +
       `Le SMS suivant s'ouvrira automatiquement.\n\n` +
-      `➡️ Pour un envoi 100% automatique, installez l'APK Android de Milord.`;
+      `➡️ Pour un envoi 100% automatique, installez l'APK Android de Milord OU activez le mode API Infobip dans les paramètres.`;
     const go = () => {
       rapidRef.current.active = true;
       rapidRef.current.queue = queue.slice(1);
@@ -1080,29 +1152,80 @@ function SendScreen({
           )}
         </View>
 
-        {/* Delay selector (Android native only) */}
-        {isAndroidNative && remaining > 0 && !rapidMode && (
-          <View style={styles.delayBox}>
-            <Text style={styles.delayLabel}>Délai entre chaque SMS</Text>
-            <View style={{ flexDirection: "row", gap: 8, marginTop: 8 }}>
-              {[500, 1000, 1500, 3000, 5000].map((ms) => (
-                <TouchableOpacity
-                  key={ms}
-                  style={[styles.delayChip, delayMs === ms && styles.delayChipActive]}
-                  onPress={() => setDelayMs(ms)}
-                  testID={`delay-${ms}-btn`}
-                >
-                  <Text style={[styles.delayChipText, delayMs === ms && styles.delayChipTextActive]}>
-                    {(ms / 1000).toFixed(ms >= 1000 ? 0 : 1)}s
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-            <Text style={styles.delayHelp}>
-              Recommandé : 1,5s pour éviter le blocage opérateur (anti-spam).
-            </Text>
+        {/* Mode selector + Sender settings */}
+        <View style={styles.delayBox}>
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+            <Text style={styles.delayLabel}>Mode d&apos;envoi</Text>
+            <TouchableOpacity onPress={() => setShowSettings((v) => !v)} testID="toggle-settings-btn">
+              <Feather name={showSettings ? "chevron-up" : "chevron-down"} size={18} color={C.muted} />
+            </TouchableOpacity>
           </View>
-        )}
+          <View style={{ flexDirection: "row", gap: 8, marginTop: 10 }}>
+            <TouchableOpacity
+              style={[styles.modeChip, sendMode === "sim" && styles.modeChipActive]}
+              onPress={() => setSendMode("sim")}
+              testID="mode-sim-btn"
+            >
+              <Feather name="smartphone" size={14} color={sendMode === "sim" ? C.primary : C.muted} />
+              <Text style={[styles.modeChipText, sendMode === "sim" && styles.modeChipTextActive]}>
+                Carte SIM
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.modeChip, sendMode === "infobip" && styles.modeChipActive]}
+              onPress={() => setSendMode("infobip")}
+              testID="mode-infobip-btn"
+            >
+              <Feather name="globe" size={14} color={sendMode === "infobip" ? C.primary : C.muted} />
+              <Text style={[styles.modeChipText, sendMode === "infobip" && styles.modeChipTextActive]}>
+                API Infobip
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          {showSettings && (
+            <View style={{ marginTop: 14 }}>
+              {isInfobipMode && (
+                <>
+                  <Text style={[styles.delayLabel, { marginTop: 4 }]}>Sender ID (3-11 caractères)</Text>
+                  <TextInput
+                    value={senderId}
+                    onChangeText={(t) => setSenderId(t.replace(/[^A-Za-z0-9 _-]/g, "").slice(0, 11))}
+                    placeholder="MILORD"
+                    placeholderTextColor={C.mutedStrong}
+                    style={[styles.input, { marginTop: 6, minHeight: 44 }]}
+                    autoCapitalize="characters"
+                    testID="sender-id-input"
+                  />
+                  <Text style={styles.delayHelp}>
+                    Nom affiché aux destinataires (ex : MILORD, INFO). Pas d&apos;espaces / accents.
+                  </Text>
+                </>
+              )}
+
+              <Text style={[styles.delayLabel, { marginTop: 14 }]}>Délai entre chaque SMS</Text>
+              <View style={{ flexDirection: "row", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+                {[500, 1000, 1500, 3000, 5000].map((ms) => (
+                  <TouchableOpacity
+                    key={ms}
+                    style={[styles.delayChip, delayMs === ms && styles.delayChipActive]}
+                    onPress={() => setDelayMs(ms)}
+                    testID={`delay-${ms}-btn`}
+                  >
+                    <Text style={[styles.delayChipText, delayMs === ms && styles.delayChipTextActive]}>
+                      {(ms / 1000).toFixed(ms >= 1000 ? 0 : 1)}s
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              <Text style={styles.delayHelp}>
+                {isInfobipMode
+                  ? "Délai recommandé : 1s minimum pour rester sous le rate-limit Infobip."
+                  : "Recommandé : 1,5s pour éviter le blocage opérateur (anti-spam)."}
+              </Text>
+            </View>
+          )}
+        </View>
 
         {/* Rapid mode button */}
         {remaining > 0 && (
@@ -1123,9 +1246,11 @@ function SendScreen({
               activeOpacity={0.85}
             >
               <Text style={styles.btnPrimaryText}>
-                {isAndroidNative
-                  ? `⚡  Envoyer les ${remaining} SMS automatiquement`
-                  : `⚡  Envoyer les ${remaining} SMS (mode rapide)`}
+                {isInfobipMode
+                  ? `⚡  Envoyer ${remaining} SMS via ${senderId || "API"}`
+                  : isAndroidNative
+                    ? `⚡  Envoyer les ${remaining} SMS automatiquement`
+                    : `⚡  Envoyer les ${remaining} SMS (mode rapide)`}
               </Text>
             </TouchableOpacity>
           )
@@ -1136,7 +1261,7 @@ function SendScreen({
           <View style={styles.rapidHint}>
             <Feather name="zap" size={14} color={C.primary} />
             <Text style={styles.rapidHintText}>
-              {isAndroidNative
+              {(isInfobipMode || isAndroidNative)
                 ? (currentIdx !== null && state.contacts[currentIdx]
                     ? `Envoi en cours : ${contactDisplayName(state.contacts[currentIdx])}${errorCount > 0 ? `  ·  ${errorCount} échec${errorCount > 1 ? "s" : ""}` : ""}`
                     : "Envoi automatique en cours…")
@@ -1145,12 +1270,16 @@ function SendScreen({
           </View>
         )}
 
-        {/* Android native info badge */}
-        {isAndroidNative && !rapidMode && remaining > 0 && (
-          <View style={styles.autoBadge}>
-            <Feather name="zap" size={14} color={C.imessage} />
-            <Text style={styles.autoBadgeText}>
-              Envoi 100% automatique activé (via ta carte SIM)
+        {/* Mode info badge */}
+        {!rapidMode && remaining > 0 && (
+          <View style={[styles.autoBadge, isInfobipMode && { backgroundColor: C.primaryDim, borderColor: C.primary }]}>
+            <Feather name="zap" size={14} color={isInfobipMode ? C.primary : C.imessage} />
+            <Text style={[styles.autoBadgeText, isInfobipMode && { color: C.primary }]}>
+              {isInfobipMode
+                ? `Envoi via API Infobip · expéditeur : ${senderId || "—"}`
+                : isAndroidNative
+                  ? "Envoi 100% automatique via ta carte SIM"
+                  : "Envoi semi-automatique (1 tap par SMS)"}
             </Text>
           </View>
         )}
@@ -1722,6 +1851,34 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17,
     fontFamily: FONT,
+  },
+
+  // mode chips
+  modeChip: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 12,
+    paddingHorizontal: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: C.border,
+    backgroundColor: C.bg,
+  },
+  modeChipActive: {
+    backgroundColor: C.primaryDim,
+    borderColor: C.primary,
+  },
+  modeChipText: {
+    color: C.muted,
+    fontSize: 13,
+    fontWeight: "700",
+    fontFamily: FONT,
+  },
+  modeChipTextActive: {
+    color: C.primary,
   },
 
   // delay selector
