@@ -906,6 +906,7 @@ function SendScreen({
   const [currentIdx, setCurrentIdx] = useState<number | null>(null);
   const [delayMs, setDelayMs] = useState(DEFAULT_DELAY_MS);
   const [errorCount, setErrorCount] = useState(0);
+  const [lastError, setLastError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [sendMode, setSendMode] = useState<"sim" | "infobip" | "ovh">(state.sendMode || "sim");
   const [senderId, setSenderId] = useState(state.senderId || DEFAULT_SENDER_ID);
@@ -1024,6 +1025,7 @@ function SendScreen({
 
   // Unified send loop — works for SIM-native (Android) and API modes (Infobip/OVH)
   const runSendLoop = async (queue: number[]) => {
+    setLastError(null);
     for (const idx of queue) {
       if (!rapidRef.current.active) break;
       const c = state.contacts[idx];
@@ -1036,6 +1038,7 @@ function SendScreen({
           const r = await sendViaApi(phone, body);
           if (!r.ok) {
             setErrorCount((n) => n + 1);
+            setLastError(r.error || "Erreur API inconnue");
             console.warn("API failed for", phone, r.error);
           } else {
             markSent(idx);
@@ -1044,11 +1047,14 @@ function SendScreen({
           await NativeSms.sendSms!(cleanPhone(c.telephone), body);
           markSent(idx);
         } else {
-          break; // unsupported
+          setLastError("Mode SIM non disponible sur cette plateforme.");
+          break;
         }
       } catch (e: any) {
         setErrorCount((n) => n + 1);
-        console.warn("Send failed for", c.telephone, e?.message || e);
+        const errMsg = e?.message || e?.code || String(e);
+        setLastError(errMsg);
+        console.warn("Send failed for", c.telephone, errMsg);
       }
       if (rapidRef.current.active) {
         await new Promise((r) => setTimeout(r, delayMs));
@@ -1342,6 +1348,20 @@ function SendScreen({
                     : "Envoi automatique en cours…")
                 : "Mode rapide actif. Envoyez le SMS dans Messages puis revenez dans Milord — le suivant s'ouvrira tout seul."}
             </Text>
+          </View>
+        )}
+
+        {/* Last error display — visible debugging */}
+        {lastError && (
+          <View style={styles.errorBox}>
+            <Feather name="alert-triangle" size={14} color="#FF6B6B" />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.errorTitle}>Dernière erreur</Text>
+              <Text style={styles.errorText} selectable>{lastError}</Text>
+            </View>
+            <TouchableOpacity onPress={() => setLastError(null)} testID="dismiss-error-btn">
+              <Feather name="x" size={16} color={C.muted} />
+            </TouchableOpacity>
           </View>
         )}
 
@@ -2051,6 +2071,35 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "700",
     fontFamily: FONT,
+  },
+
+  // error box
+  errorBox: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+    backgroundColor: "rgba(255,107,107,0.1)",
+    borderWidth: 1,
+    borderColor: "rgba(255,107,107,0.4)",
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginTop: 10,
+  },
+  errorTitle: {
+    color: "#FF6B6B",
+    fontSize: 11,
+    fontWeight: "800",
+    fontFamily: FONT,
+    letterSpacing: 0.5,
+    textTransform: "uppercase",
+    marginBottom: 2,
+  },
+  errorText: {
+    color: C.text,
+    fontSize: 12,
+    fontFamily: FONT,
+    lineHeight: 16,
   },
 
   // contact card
