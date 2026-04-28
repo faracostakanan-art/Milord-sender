@@ -243,6 +243,16 @@ function cleanPhone(raw: string): string {
   return hasPlus ? `+${digits}` : digits;
 }
 
+function normalizePhoneIntl(raw: string): string {
+  // Convert French national '06xxxxxxxx' to international '+336xxxxxxxx'
+  const cleaned = cleanPhone(raw);
+  if (cleaned.startsWith("+")) return cleaned;
+  if (cleaned.startsWith("00")) return "+" + cleaned.slice(2);
+  if (cleaned.startsWith("0") && cleaned.length >= 10) return "+33" + cleaned.slice(1);
+  if (cleaned.startsWith("33")) return "+" + cleaned;
+  return "+" + cleaned;
+}
+
 function buildSmsUrl(phone: string, body: string): string {
   const cleaned = cleanPhone(phone);
   const encoded = encodeURIComponent(body);
@@ -1044,7 +1054,7 @@ function SendScreen({
             markSent(idx);
           }
         } else if (isAndroidNative) {
-          await NativeSms.sendSms!(cleanPhone(c.telephone), body);
+          await NativeSms.sendSms!(normalizePhoneIntl(c.telephone), body);
           markSent(idx);
         } else {
           setLastError("Mode SIM non disponible sur cette plateforme.");
@@ -1284,7 +1294,7 @@ function SendScreen({
 
               <Text style={[styles.delayLabel, { marginTop: 14 }]}>Délai entre chaque SMS</Text>
               <View style={{ flexDirection: "row", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
-                {[500, 1000, 1500, 3000, 5000].map((ms) => (
+                {[1000, 3000, 5000, 10000, 15000, 30000].map((ms) => (
                   <TouchableOpacity
                     key={ms}
                     style={[styles.delayChip, delayMs === ms && styles.delayChipActive]}
@@ -1292,7 +1302,7 @@ function SendScreen({
                     testID={`delay-${ms}-btn`}
                   >
                     <Text style={[styles.delayChipText, delayMs === ms && styles.delayChipTextActive]}>
-                      {(ms / 1000).toFixed(ms >= 1000 ? 0 : 1)}s
+                      {(ms / 1000).toFixed(0)}s
                     </Text>
                   </TouchableOpacity>
                 ))}
@@ -1358,6 +1368,17 @@ function SendScreen({
             <View style={{ flex: 1 }}>
               <Text style={styles.errorTitle}>Dernière erreur</Text>
               <Text style={styles.errorText} selectable>{lastError}</Text>
+              {/Generic failure|GENERIC_FAILURE|RADIO|NETWORK|LIMIT/i.test(lastError) && (
+                <Text style={[styles.errorText, { marginTop: 6, fontStyle: "italic", color: C.muted }]}>
+                  Cette erreur vient de ta carte SIM ou de l&apos;opérateur (anti-spam carrier).
+                  Essaie un délai plus long (10-30s), ou utilise le mode OVH/Infobip pour les envois en masse.
+                </Text>
+              )}
+              {/PERMISSION/i.test(lastError) && (
+                <Text style={[styles.errorText, { marginTop: 6, fontStyle: "italic", color: C.muted }]}>
+                  Va dans Paramètres Android → Applications → Milord Sender → Autorisations → active SMS et Téléphone.
+                </Text>
+              )}
             </View>
             <TouchableOpacity onPress={() => setLastError(null)} testID="dismiss-error-btn">
               <Feather name="x" size={16} color={C.muted} />
