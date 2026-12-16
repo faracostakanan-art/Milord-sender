@@ -21,15 +21,7 @@ export default function Root({ children }: PropsWithChildren) {
         <meta name="apple-mobile-web-app-title" content="Milord" />
         <meta name="mobile-web-app-capable" content="yes" />
         <meta name="theme-color" content="#0A0A0A" />
-        <link rel="apple-touch-icon" href="/assets/assets/images/icon.png" />
-
-        {/* Google Fonts */}
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
-        <link
-          href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap"
-          rel="stylesheet"
-        />
+        <link rel="apple-touch-icon" href="/assets/assets/images/app-icon-square.png" />
 
         <ScrollViewStyleReset />
         <style

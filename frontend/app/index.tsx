@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   View,
   Text,
@@ -6,7 +6,6 @@ import {
   TouchableOpacity,
   TextInput,
   ScrollView,
-  FlatList,
   SafeAreaView,
   KeyboardAvoidingView,
   Platform,
@@ -14,11 +13,11 @@ import {
   Alert,
   ActivityIndicator,
   PermissionsAndroid,
-  InteractionManager,
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { Feather } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { parseCsvContacts } from "../lib/csv-import";
 
 // Native SMS sender — Android only, loaded conditionally to avoid web crashes
 let NativeSms: { sendSms?: (phone: string, text: string, sim?: number) => Promise<void> } = {};
@@ -26,9 +25,7 @@ if (Platform.OS === "android") {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     NativeSms = require("expo-android-sms-sender");
-  } catch (e) {
-    NativeSms = {};
-  }
+  } catch {}
 }
 
 // ---------- Colors (Crimson / Dark) ----------
@@ -48,7 +45,7 @@ const C = {
   imessageDim: "rgba(52,199,89,0.15)",
 };
 
-const FONT = Platform.select({ web: "'Manrope', sans-serif", default: "System" });
+const FONT = Platform.select({ web: "system-ui", default: "System" });
 
 // ---------- Types ----------
 type Contact = {
@@ -61,41 +58,13 @@ type State = {
   template: string;
   sent: number[]; // indices of sent contacts
   columns?: string[]; // detected column names
-  sendMode?: "sim" | "infobip" | "ovh"; // SIM card / Infobip API / OVH API
-  senderId?: string; // alphanumeric sender used in API modes
 };
 
 const STORAGE_KEY = "milord.state.v2";
+const TEMPLATE_STORAGE_KEY = "milord.state.v2.template";
+const PROGRESS_STORAGE_KEY = "milord.state.v2.progress";
 const DEFAULT_TEMPLATE = "Bonjour {prenom} {nom},";
 const DEFAULT_DELAY_MS = 1500; // 1.5s between SMS
-const DEFAULT_SENDER_ID = "INFO SG";
-
-const BACKEND_URL = process.env.EXPO_PUBLIC_BACKEND_URL || "";
-const API_BASE = `${BACKEND_URL}/api`;
-
-const PHONE_HINTS = [
-  "telephone", "tel", "phone", "mobile", "portable",
-  "numero", "num", "gsm", "cellular", "cell", "sms",
-];
-
-function looksLikePhone(s: string): boolean {
-  return /^[+\d][\d\s().-]{5,}$/.test((s || "").trim());
-}
-
-function detectColumnType(value: string): string | null {
-  const v = (value || "").trim();
-  if (!v) return null;
-  if (looksLikePhone(v)) return "telephone";
-  if (/@/.test(v) && /\.[a-z]{2,}$/i.test(v)) return "email";
-  if (/^[A-Z]{2}\d{2}[\dA-Z\s]{8,}$/i.test(v.replace(/\s+/g, ""))) return "iban";
-  if (/^[A-Z]{4}[A-Z0-9]{4}([A-Z0-9]{3})?$/.test(v)) return "bic";
-  if (/^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}$/.test(v)) return "date_naissance";
-  if (/[A-Za-zÀ-ÿ]+\s*\(\d{4,5}\)/.test(v)) return "ville";
-  if (/^\d{5}$/.test(v)) return "code_postal";
-  if (/^\d+\s+[A-Za-zÀ-ÿ]/.test(v) && v.length > 6) return "adresse";
-  if (/^[A-ZÀ-Ÿ][a-zà-ÿ]+(\s+[A-ZÀ-Ÿ][a-zà-ÿ]+)+$/.test(v)) return "nom";
-  return null;
-}
 
 function slug(s: string): string {
   return (s || "")
@@ -107,105 +76,6 @@ function slug(s: string): string {
 }
 
 // ---------- Helpers ----------
-function parseContacts(raw: string): { contacts: Contact[]; columns: string[] } {
-  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length === 0) return { contacts: [], columns: [] };
-
-  // Detect best separator on first line: tab, pipe, semicolon, comma
-  const seps: { ch: string; re: RegExp; count: number }[] = [
-    { ch: "\t", re: /\t/g, count: 0 },
-    { ch: "|", re: /\|/g, count: 0 },
-    { ch: ";", re: /;/g, count: 0 },
-    { ch: ",", re: /,/g, count: 0 },
-  ];
-  for (const s of seps) s.count = (lines[0].match(s.re) || []).length;
-  seps.sort((a, b) => b.count - a.count);
-  const sepCh = seps[0].count > 0 ? seps[0].ch : ",";
-  const splitRe = new RegExp(
-    sepCh === "\t" ? "\\t" : sepCh === "|" ? "\\|" : sepCh === ";" ? ";" : ","
-  );
-
-  const splitLine = (line: string) =>
-    line.split(splitRe).map((c) => c.replace(/^\s*"|"\s*$/g, "").trim());
-
-  // Detect header row: at least one cell that does NOT look like a phone AND no cell looks like an email
-  const firstCells = splitLine(lines[0]);
-  const anyPhone = firstCells.some((c) => looksLikePhone(c));
-  const anyEmail = firstCells.some((c) => /@/.test(c));
-  const hasHeader = !anyPhone && !anyEmail && firstCells.length >= 2;
-
-  let columns: string[];
-  let dataLines: string[];
-  if (hasHeader) {
-    columns = firstCells.map((h, i) => slug(h) || `col${i + 1}`);
-    dataLines = lines.slice(1);
-  } else {
-    // Smart detection: scan first data row to guess column types
-    const used = new Set<string>();
-    columns = firstCells.map((cell, i) => {
-      const t = detectColumnType(cell);
-      if (t && !used.has(t)) {
-        used.add(t);
-        return t;
-      }
-      // legacy fallback for first 3 cols when no detection
-      if (i === 0 && firstCells.length <= 3 && !used.has("prenom")) { used.add("prenom"); return "prenom"; }
-      if (i === 1 && firstCells.length <= 3 && !used.has("nom")) { used.add("nom"); return "nom"; }
-      if (i === 2 && firstCells.length <= 3 && !used.has("telephone")) { used.add("telephone"); return "telephone"; }
-      return `col${i + 1}`;
-    });
-    // Ensure at least one telephone column
-    if (!columns.includes("telephone")) {
-      const phoneCellIdx = firstCells.findIndex((c) => looksLikePhone(c));
-      if (phoneCellIdx >= 0) columns[phoneCellIdx] = "telephone";
-    }
-    dataLines = lines;
-  }
-
-  // Find phone column index by name hint, else by content scan
-  let phoneIdx = columns.findIndex((c) => PHONE_HINTS.some((h) => c.includes(h)));
-
-  const contacts: Contact[] = [];
-  for (const line of dataLines) {
-    const cells = splitLine(line);
-    if (cells.every((c) => !c)) continue;
-
-    // detect phone for this row
-    let telephone = "";
-    let usedIdx = phoneIdx;
-    if (phoneIdx >= 0 && cells[phoneIdx] && looksLikePhone(cells[phoneIdx])) {
-      telephone = cells[phoneIdx];
-    } else {
-      const idx = cells.findIndex((c) => looksLikePhone(c));
-      if (idx >= 0) {
-        telephone = cells[idx];
-        usedIdx = idx;
-      }
-    }
-    if (!telephone) continue;
-    telephone = telephone.replace(/\s+/g, "");
-
-    // build fields dictionary
-    const fields: Record<string, string> = {};
-    for (let i = 0; i < cells.length; i++) {
-      const key = columns[i] || `col${i + 1}`;
-      fields[key] = cells[i] || "";
-    }
-    // ensure 'telephone' alias is set so {telephone} works in templates
-    if (!fields["telephone"]) fields["telephone"] = telephone;
-    if (usedIdx >= 0 && columns[usedIdx]) {
-      // also alias the detected column under its real name
-    }
-
-    contacts.push({ telephone, fields });
-  }
-
-  // Recompute final columns from any contact (in case header missed cols)
-  const colSet = new Set<string>(columns);
-  for (const c of contacts) Object.keys(c.fields).forEach((k) => colSet.add(k));
-  return { contacts, columns: Array.from(colSet) };
-}
-
 function personalize(tpl: string, c: Contact): string {
   return (tpl || "").replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, key) => {
     const k = slug(key);
@@ -395,40 +265,91 @@ type Screen = "home" | "import" | "template" | "send";
 export default function App() {
   const [screen, setScreen] = useState<Screen>("home");
   const [state, setState] = useState<State>({ contacts: [], template: DEFAULT_TEMPLATE, sent: [], columns: [] });
+  const stateRef = useRef(state);
+  const storageWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
-    AsyncStorage.getItem(STORAGE_KEY).then((raw) => {
-      if (raw) {
+    let active = true;
+    Promise.all([
+      AsyncStorage.getItem(STORAGE_KEY),
+      AsyncStorage.getItem(TEMPLATE_STORAGE_KEY),
+      AsyncStorage.getItem(PROGRESS_STORAGE_KEY),
+    ]).then(async ([raw, templateRaw, progressRaw]) => {
+      if (!active) return;
+      try {
+        const parsed = raw ? JSON.parse(raw) : {};
+        const sourceContacts = Array.isArray(parsed.contacts) ? parsed.contacts : [];
+        const needsMigration = sourceContacts.some((c: any) => !c || !c.fields);
+        const contacts = needsMigration
+          ? sourceContacts.map((c: any) => {
+              if (c?.fields) return c;
+              const fields: Record<string, string> = {};
+              if (c?.prenom != null) fields.prenom = String(c.prenom);
+              if (c?.nom != null) fields.nom = String(c.nom);
+              if (c?.telephone != null) fields.telephone = String(c.telephone);
+              return { telephone: String(c?.telephone || ""), fields };
+            })
+          : sourceContacts;
+        let savedTemplate: string | undefined;
+        let savedProgress: number[] | undefined;
+        try { savedTemplate = templateRaw ? JSON.parse(templateRaw) : undefined; } catch {}
         try {
-          const parsed = JSON.parse(raw);
-          // migrate old format ({prenom, nom, telephone}) to new ({telephone, fields})
-          const migrated = (parsed.contacts || []).map((c: any) => {
-            if (c && c.fields) return c;
-            const fields: Record<string, string> = {};
-            if (c?.prenom) fields["prenom"] = c.prenom;
-            if (c?.nom) fields["nom"] = c.nom;
-            if (c?.telephone) fields["telephone"] = c.telephone;
-            return { telephone: c?.telephone || "", fields };
-          });
-          setState({
-            contacts: migrated,
-            template: parsed.template || DEFAULT_TEMPLATE,
-            sent: parsed.sent || [],
-            columns: parsed.columns || [],
-            sendMode: parsed.sendMode || "sim",
-            senderId: parsed.senderId || DEFAULT_SENDER_ID,
-          });
+          const value = progressRaw ? JSON.parse(progressRaw) : undefined;
+          if (Array.isArray(value)) savedProgress = value.filter(Number.isInteger);
         } catch {}
+        const restored: State = {
+          contacts,
+          template: savedTemplate || parsed.template || DEFAULT_TEMPLATE,
+          sent: savedProgress || (Array.isArray(parsed.sent) ? parsed.sent : []),
+          columns: Array.isArray(parsed.columns) ? parsed.columns : [],
+        };
+        stateRef.current = restored;
+        setState(restored);
+        // One-way compatibility migration: large contact data is written once, never with every SMS.
+        if (raw && (needsMigration || parsed.template || parsed.sent)) {
+          await Promise.all([
+            AsyncStorage.setItem(STORAGE_KEY, JSON.stringify({ contacts, columns: restored.columns })),
+            AsyncStorage.setItem(TEMPLATE_STORAGE_KEY, JSON.stringify(restored.template)),
+            AsyncStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(restored.sent)),
+          ]);
+        }
+      } catch (e: any) {
+        Alert.alert("Restauration impossible", `Les données locales n'ont pas pu être lues : ${e?.message || e}`);
+      } finally {
+        if (active) setLoaded(true);
       }
+    }).catch((e: any) => {
+      if (!active) return;
+      Alert.alert("Stockage indisponible", `Le stockage local n'a pas répondu : ${e?.message || e}`);
       setLoaded(true);
     });
+    return () => { active = false; };
   }, []);
 
   const update = async (patch: Partial<State>) => {
-    const next = { ...state, ...patch };
+    const next = { ...stateRef.current, ...patch };
+    stateRef.current = next;
     setState(next);
-    await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    const write = async () => {
+      const writes: Promise<void>[] = [];
+      if ("contacts" in patch || "columns" in patch) {
+        writes.push(AsyncStorage.setItem(STORAGE_KEY, JSON.stringify({ contacts: next.contacts, columns: next.columns || [] })));
+      }
+      if ("template" in patch) writes.push(AsyncStorage.setItem(TEMPLATE_STORAGE_KEY, JSON.stringify(next.template)));
+      if ("sent" in patch || "contacts" in patch) {
+        writes.push(AsyncStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(next.sent || [])));
+      }
+      await Promise.all(writes);
+    };
+    const queuedWrite = storageWriteQueueRef.current.catch(() => {}).then(write);
+    storageWriteQueueRef.current = queuedWrite;
+    try {
+      await queuedWrite;
+    } catch (e: any) {
+      Alert.alert("Sauvegarde impossible", `L'espace de stockage local a refusé la sauvegarde : ${e?.message || e}`);
+      throw e;
+    }
   };
 
   if (!loaded) {
@@ -618,44 +539,50 @@ function ImportScreen({
   onBack: () => void;
   onNext: (c: Contact[], columns: string[]) => void;
 }) {
-  // Rebuild raw text from existing contacts (preserve all columns)
-  const initialRaw = useMemo(() => {
-    if (!initial || initial.length === 0) return "";
-    const cols = Array.from(
-      new Set(initial.flatMap((c) => Object.keys(c.fields || {})))
-    );
-    const header = cols.join(",");
-    const lines = initial.map((c) => cols.map((k) => c.fields?.[k] ?? "").join(","));
-    return [header, ...lines].join("\n");
-  }, [initial]);
-
-  const [raw, setRaw] = useState(initialRaw);
+  const [raw, setRaw] = useState("");
+  const sourceRef = useRef("");
+  const [inputVersion, setInputVersion] = useState(0);
   const [fileName, setFileName] = useState<string>("");
   const [helpOpen, setHelpOpen] = useState(false);
-
-  // Debounced parsing: avoids re-parsing 5000+ rows on every keystroke
-  const [parsed, setParsed] = useState<{ contacts: Contact[]; columns: string[] }>({ contacts: [], columns: [] });
+  const [parsed, setParsed] = useState({ contacts: [] as Contact[], columns: [] as string[], rowsRead: 0, skippedRows: 0, malformedRows: 0 });
   const [parsing, setParsing] = useState(false);
+  const [rowsInProgress, setRowsInProgress] = useState(0);
+  const [parseError, setParseError] = useState<string | null>(null);
   useEffect(() => {
-    if (!raw) {
-      setParsed({ contacts: [], columns: [] });
+    let cancelled = false;
+    const source = sourceRef.current;
+    if (!source.trim()) {
+      setParsed({ contacts: [], columns: [], rowsRead: 0, skippedRows: 0, malformedRows: 0 });
       setParsing(false);
-      return;
+      setParseError(null);
+      return () => { cancelled = true; };
     }
+    setParsed({ contacts: [], columns: [], rowsRead: 0, skippedRows: 0, malformedRows: 0 });
     setParsing(true);
+    setRowsInProgress(0);
+    setParseError(null);
     const timer = setTimeout(() => {
-      InteractionManager.runAfterInteractions(() => {
-        try {
-          const result = parseContacts(raw);
+      void parseCsvContacts(source, (rows) => {
+        if (!cancelled) setRowsInProgress(rows);
+      }).then((result) => {
+        if (!cancelled) {
           setParsed(result);
-        } catch {
-          setParsed({ contacts: [], columns: [] });
+          setRowsInProgress(result.rowsRead);
         }
-        setParsing(false);
+      }).catch((error: any) => {
+        if (!cancelled) setParseError(error?.message || "Le fichier n'a pas pu être analysé.");
+      }).finally(() => {
+        if (!cancelled) {
+          setParsing(false);
+          sourceRef.current = "";
+        }
       });
-    }, 350);
-    return () => clearTimeout(timer);
-  }, [raw]);
+    }, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [inputVersion]);
 
   const contacts = parsed.contacts;
   const columns = parsed.columns;
@@ -664,8 +591,10 @@ function ImportScreen({
     try {
       const content = await pickTextFileWeb();
       if (content != null) {
-        setRaw(content);
+        sourceRef.current = content;
+        setRaw("");
         setFileName("Fichier chargé ✓");
+        setInputVersion((version) => version + 1);
       }
     } catch (e: any) {
       Alert.alert("Erreur", `Impossible de lire le fichier : ${e?.message || e}`);
@@ -681,8 +610,13 @@ function ImportScreen({
         <Text style={styles.h1}>Importez votre fichier</Text>
         <Text style={styles.help}>
           Format <Text style={styles.tag}>.csv</Text> (virgules), <Text style={styles.tag}>.txt</Text> (barres verticales), tabulations ou points-virgules.
-          La 1<Text style={{ fontSize: 9 }}>ère</Text> ligne peut contenir les noms de colonnes.
+          Les guillemets CSV et les accents sont pris en charge; IBAN et dates restent du texte.
         </Text>
+        {initial.length > 0 && (
+          <Text style={[styles.help, { marginTop: 8 }]}>
+            Campagne actuelle : {initial.length.toLocaleString("fr-FR")} contacts. Le nouveau fichier la remplacera après validation.
+          </Text>
+        )}
 
         <TouchableOpacity
           onPress={pickFile}
@@ -728,7 +662,12 @@ function ImportScreen({
         <Text style={[styles.label, { marginTop: 24 }]}>Ou collez directement :</Text>
         <TextInput
           value={raw}
-          onChangeText={(t) => { setRaw(t); setFileName(""); }}
+          onChangeText={(t) => {
+            setRaw(t);
+            sourceRef.current = t;
+            setFileName("");
+            setInputVersion((version) => version + 1);
+          }}
           placeholder={"prenom,nom,telephone,email\nElisa,Charbonnel,0671178544,elisa@x.fr"}
           placeholderTextColor={C.mutedStrong}
           multiline
@@ -737,11 +676,24 @@ function ImportScreen({
           testID="contacts-raw-input"
         />
 
-        {parsing && raw && (
+        {parsing && (
           <View style={[styles.previewBox, { backgroundColor: "rgba(255,255,255,0.04)", borderColor: C.border }]}>
             <ActivityIndicator size="small" color={C.primary} />
-            <Text style={[styles.previewBoxText, { color: C.muted }]}>Analyse du fichier…</Text>
+            <Text style={[styles.previewBoxText, { color: C.muted }]}>Analyse en cours · {rowsInProgress.toLocaleString("fr-FR")} lignes…</Text>
           </View>
+        )}
+
+        {!!parseError && (
+          <View style={styles.errorBox}>
+            <Feather name="alert-triangle" size={14} color="#FF6B6B" />
+            <Text style={styles.errorText}>{parseError}</Text>
+          </View>
+        )}
+
+        {!parsing && !parseError && contacts.length === 0 && (raw.length > 0 || fileName.length > 0) && (
+          <Text style={[styles.help, { marginTop: 10 }]}>
+            Aucun numéro de téléphone valide détecté parmi {parsed.rowsRead.toLocaleString("fr-FR")} ligne(s) lue(s); {parsed.skippedRows.toLocaleString("fr-FR")} ligne(s) écartée(s). Vérifie l’en-tête téléphone et les numéros.
+          </Text>
         )}
 
         {!parsing && contacts.length > 0 && (
@@ -749,9 +701,14 @@ function ImportScreen({
             <View style={styles.previewBox}>
               <Feather name="check-circle" size={16} color={C.imessage} />
               <Text style={styles.previewBoxText}>
-                {contacts.length} contact{contacts.length > 1 ? "s" : ""} · {columns.length} colonne{columns.length > 1 ? "s" : ""}
+                {contacts.length.toLocaleString("fr-FR")} contacts · {columns.length} colonnes · {parsed.rowsRead.toLocaleString("fr-FR")} lignes lues
               </Text>
             </View>
+            {(parsed.skippedRows > 0 || parsed.malformedRows > 0) && (
+              <Text style={[styles.help, { marginTop: 8 }]}>
+                {parsed.skippedRows.toLocaleString("fr-FR")} ligne(s) ignorée(s) faute de numéro exploitable ou pour format malformé; les enregistrements CSV cassés sont comptés séparément ({parsed.malformedRows}). Vérifie ces lignes avant de continuer.
+              </Text>
+            )}
 
             {/* Detected columns */}
             <View style={styles.colsBox}>
@@ -911,57 +868,76 @@ function SendScreen({
   onBack: () => void;
   onUpdate: (patch: Partial<State>) => Promise<void>;
 }) {
-  const [sentSet, setSentSet] = useState<Set<number>>(new Set(state.sent));
+  const sentSetRef = useRef<Set<number> | null>(null);
+  if (!sentSetRef.current) sentSetRef.current = new Set(state.sent);
+  const sentSet = sentSetRef.current;
+  const [sentRevision, setSentRevision] = useState(0);
+  const [listPage, setListPage] = useState(0);
   const [rapidMode, setRapidMode] = useState(false);
+  const [startPending, setStartPending] = useState(false);
+  const [loopBusy, setLoopBusy] = useState(false);
   const [currentIdx, setCurrentIdx] = useState<number | null>(null);
   const [delayMs, setDelayMs] = useState(DEFAULT_DELAY_MS);
   const [errorCount, setErrorCount] = useState(0);
   const [lastError, setLastError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
-  const [sendMode, setSendMode] = useState<"sim" | "infobip" | "ovh">(state.sendMode || "sim");
-  const [senderId, setSenderId] = useState(state.senderId || DEFAULT_SENDER_ID);
   const rapidRef = useRef({ active: false, queue: [] as number[] });
-
-  // Persist mode + sender preferences whenever they change
-  useEffect(() => {
-    onUpdate({ sendMode, senderId });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sendMode, senderId]);
+  const startLockRef = useRef(false);
+  const nativeLoopRef = useRef(false);
+  const onUpdateRef = useRef(onUpdate);
+  onUpdateRef.current = onUpdate;
 
   const isAndroidNative = Platform.OS === "android" && !!NativeSms.sendSms;
-  const isInfobipMode = sendMode === "infobip";
-  const isOvhMode = sendMode === "ovh";
-  const isApiMode = isInfobipMode || isOvhMode;
 
   const total = state.contacts.length;
   const sent = sentSet.size;
   const remaining = total - sent;
   const pct = total > 0 ? (sent / total) * 100 : 0;
+  const PAGE_SIZE = 100;
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const pageStart = Math.min(listPage, pageCount - 1) * PAGE_SIZE;
+  const visibleContacts = state.contacts.slice(pageStart, pageStart + PAGE_SIZE);
 
   const persistTimerRef = useRef<any>(null);
-  const persist = (set: Set<number>) => {
-    // Debounce AsyncStorage writes — for huge campaigns (5000+ SMS), avoid 5000 writes
+  const persist = () => {
     if (persistTimerRef.current) clearTimeout(persistTimerRef.current);
     persistTimerRef.current = setTimeout(() => {
-      onUpdate({ sent: Array.from(set) });
+      persistTimerRef.current = null;
+      void onUpdateRef.current({ sent: Array.from(sentSetRef.current || []) }).catch((e: any) => {
+        setLastError(`La progression n'a pas pu être sauvegardée : ${e?.message || e}`);
+      });
     }, 500);
   };
 
-  const flushPersist = async (set: Set<number>) => {
+  const flushPersist = async () => {
     if (persistTimerRef.current) {
       clearTimeout(persistTimerRef.current);
       persistTimerRef.current = null;
     }
-    await onUpdate({ sent: Array.from(set) });
+    await onUpdateRef.current({ sent: Array.from(sentSetRef.current || []) });
   };
 
+  useEffect(() => () => {
+    rapidRef.current.active = false;
+    rapidRef.current.queue = [];
+    if (persistTimerRef.current) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+      void onUpdateRef.current({ sent: Array.from(sentSetRef.current || []) }).catch(() => {});
+    }
+  }, []);
+
   const markSent = (i: number) => {
-    setSentSet((prev) => {
-      const next = new Set(prev);
-      next.add(i);
-      persist(next);
-      return next;
-    });
+    if (sentSet.has(i)) return;
+    sentSet.add(i);
+    setSentRevision((revision) => revision + 1);
+    persist();
+  };
+
+  const unmarkSent = (i: number) => {
+    if (!sentSet.delete(i)) return;
+    setSentRevision((revision) => revision + 1);
+    persist();
   };
 
   const openSmsFor = (idx: number): boolean => {
@@ -1010,151 +986,125 @@ function SendScreen({
     document.addEventListener("visibilitychange", handler);
     return () => document.removeEventListener("visibilitychange", handler);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.contacts, state.template, sentSet]);
+  }, [state.contacts, state.template, sentRevision]);
 
-  // Send SMS through API backend (Infobip or OVH)
-  const sendViaApi = async (phone: string, text: string): Promise<{ ok: boolean; error?: string }> => {
-    try {
-      const res = await fetch(`${API_BASE}/sms/send`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          to: phone,
-          text,
-          sender: senderId || DEFAULT_SENDER_ID,
-          provider: isOvhMode ? "ovh" : "infobip",
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data?.success) return { ok: true };
-      return { ok: false, error: data?.error || `HTTP ${res.status}` };
-    } catch (e: any) {
-      return { ok: false, error: e?.message || "Erreur réseau" };
-    }
-  };
-
-  // Unified send loop — works for SIM-native (Android) and API modes (Infobip/OVH)
-  const runSendLoop = async (queue: number[]) => {
+  // Unified send loop — uses the native SIM sender on Android
+  const runSendLoop = async () => {
     setLastError(null);
-    for (const idx of queue) {
-      if (!rapidRef.current.active) break;
-      const c = state.contacts[idx];
-      if (!c) continue;
-      const body = personalize(state.template, c);
-      setCurrentIdx(idx);
-      try {
-        if (isApiMode) {
-          const phone = cleanPhone(c.telephone);
-          const r = await sendViaApi(phone, body);
-          if (!r.ok) {
-            setErrorCount((n) => n + 1);
-            setLastError(r.error || "Erreur API inconnue");
-            console.warn("API failed for", phone, r.error);
-          } else {
+    try {
+      for (let idx = 0; idx < state.contacts.length; idx++) {
+        if (!rapidRef.current.active) break;
+        if (sentSet.has(idx)) continue;
+        const c = state.contacts[idx];
+        if (!c) continue;
+        const body = personalize(state.template, c);
+        setCurrentIdx(idx);
+        try {
+          if (isAndroidNative) {
+            await NativeSms.sendSms!(normalizePhoneIntl(c.telephone), body);
             markSent(idx);
+          } else {
+            setLastError("Mode SIM non disponible sur cette plateforme.");
+            break;
           }
-        } else if (isAndroidNative) {
-          await NativeSms.sendSms!(normalizePhoneIntl(c.telephone), body);
-          markSent(idx);
-        } else {
-          setLastError("Mode SIM non disponible sur cette plateforme.");
-          break;
+        } catch (e: any) {
+          setErrorCount((n) => n + 1);
+          const errMsg = e?.message || e?.code || String(e);
+          setLastError(errMsg);
+          console.warn("Send failed for", c.telephone, errMsg);
         }
-      } catch (e: any) {
-        setErrorCount((n) => n + 1);
-        const errMsg = e?.message || e?.code || String(e);
-        setLastError(errMsg);
-        console.warn("Send failed for", c.telephone, errMsg);
+        if (rapidRef.current.active) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
       }
-      if (rapidRef.current.active) {
-        await new Promise((r) => setTimeout(r, delayMs));
+    } catch (e: any) {
+      setLastError(`Erreur pendant la campagne : ${e?.message || e}`);
+    } finally {
+      rapidRef.current.active = false;
+      nativeLoopRef.current = false;
+      startLockRef.current = false;
+      setStartPending(false);
+      setLoopBusy(false);
+      setRapidMode(false);
+      setCurrentIdx(null);
+      // Persist all confirmed sends even if the loop ended early.
+      try {
+        await flushPersist();
+      } catch (e: any) {
+        setLastError(`La progression n'a pas pu être sauvegardée : ${e?.message || e}`);
       }
     }
-    rapidRef.current.active = false;
-    setRapidMode(false);
-    setCurrentIdx(null);
-    // ensure final state is saved to disk
-    setSentSet((s) => { flushPersist(s); return s; });
   };
 
   const startRapid = async () => {
-    const queue: number[] = [];
-    for (let i = 0; i < state.contacts.length; i++) {
-      if (!sentSet.has(i)) queue.push(i);
-    }
-    if (queue.length === 0) {
+    if (startLockRef.current || nativeLoopRef.current || rapidRef.current.active) return;
+    if (remaining === 0) {
       Alert.alert("Terminé", "Tous les SMS ont déjà été envoyés.");
       return;
     }
-
-    // ---------- API mode (Infobip or OVH) — works on every platform ----------
-    if (isApiMode) {
-      const cleanedSender = (senderId || "").trim();
-      if (isInfobipMode && !cleanedSender) {
-        Alert.alert("Sender ID manquant", "Configurez un sender ID (ex : INFO SG) dans les paramètres.");
-        return;
-      }
-      const providerLabel = isInfobipMode ? "Infobip" : "OVH";
-      const minutes = Math.ceil((queue.length * delayMs) / 60000);
-      const senderLine = cleanedSender ? `Expéditeur affiché : ${cleanedSender}` : "Expéditeur : numéro court automatique OVH";
-      const confirmMsg = `${queue.length} SMS via API ${providerLabel}\n\n${senderLine}\n⏱ Délai entre chaque : ${(delayMs / 1000).toFixed(1)}s\n⏳ Durée estimée : ~${minutes} min\n\n💰 Chaque SMS sera facturé sur ton compte ${providerLabel}.`;
-      const go = () => {
-        setErrorCount(0);
-        rapidRef.current.active = true;
-        setRapidMode(true);
-        runSendLoop(queue);
-      };
-      if (Platform.OS === "web") {
-        if (window.confirm(confirmMsg)) go();
-      } else {
-        Alert.alert(`Envoi automatique (${providerLabel})`, confirmMsg, [
-          { text: "Annuler", style: "cancel" },
-          { text: "Démarrer", onPress: go },
-        ]);
-      }
-      return;
-    }
+    startLockRef.current = true;
+    setStartPending(true);
 
     // ---------- Android-native (SIM) mode ----------
     if (isAndroidNative) {
       const ok = await requestAndroidPermission();
       if (!ok) {
+        startLockRef.current = false;
+        setStartPending(false);
         Alert.alert(
           "Permission refusée",
           "Milord a besoin de la permission SEND_SMS pour envoyer automatiquement les SMS. Activez-la dans les paramètres de l'application."
         );
         return;
       }
-      const minutes = Math.ceil((queue.length * delayMs) / 60000);
+      const minutes = Math.ceil((remaining * delayMs) / 60000);
       Alert.alert(
         "Envoi automatique",
-        `${queue.length} SMS vont être envoyés automatiquement depuis votre carte SIM.\n\n⏱ Délai entre chaque : ${(delayMs / 1000).toFixed(1)}s\n⏳ Durée estimée : ~${minutes} min\n\n⚠️ Chaque SMS sera facturé selon votre forfait opérateur.`,
+        `${remaining} SMS vont être envoyés automatiquement depuis votre carte SIM.\n\n⏱ Délai entre chaque : ${(delayMs / 1000).toFixed(1)}s\n⏳ Durée estimée : ~${minutes} min\n\n⚠️ Chaque SMS sera facturé selon votre forfait opérateur.`,
         [
-          { text: "Annuler", style: "cancel" },
+          { text: "Annuler", style: "cancel", onPress: () => {
+            startLockRef.current = false;
+            setStartPending(false);
+          } },
           {
             text: "Démarrer",
             onPress: () => {
+              if (nativeLoopRef.current) return;
               setErrorCount(0);
+              nativeLoopRef.current = true;
               rapidRef.current.active = true;
+              startLockRef.current = false;
+              setStartPending(false);
+              setLoopBusy(true);
               setRapidMode(true);
-              runSendLoop(queue);
+              void runSendLoop();
             },
           },
-        ]
+        ],
+        { cancelable: true, onDismiss: () => {
+          if (!nativeLoopRef.current) {
+            startLockRef.current = false;
+            setStartPending(false);
+          }
+        } }
       );
       return;
     }
 
     // Web / iOS fallback (semi-automatic — opens Messages)
+    const queue: number[] = [];
+    for (let i = 0; i < state.contacts.length; i++) if (!sentSet.has(i)) queue.push(i);
     const confirmMsg =
       `Mode rapide : ${queue.length} SMS à envoyer.\n\n` +
       `⚠️ Cette plateforme ne permet pas l'envoi 100% automatique. ` +
       `Pour chaque SMS :\n1. Tapez sur "Envoyer" dans Messages\n2. Revenez dans Milord\n` +
       `Le SMS suivant s'ouvrira automatiquement.\n\n` +
-      `➡️ Pour un envoi 100% automatique, installez l'APK Android de Milord OU activez le mode API Infobip dans les paramètres.`;
+      `➡️ Pour un envoi 100% automatique, installez l'APK Android de Milord.`;
     const go = () => {
       rapidRef.current.active = true;
       rapidRef.current.queue = queue.slice(1);
+      startLockRef.current = false;
+      setStartPending(false);
       setRapidMode(true);
       const first = queue[0];
       setCurrentIdx(first);
@@ -1163,11 +1113,23 @@ function SendScreen({
     };
     if (Platform.OS === "web") {
       if (window.confirm(confirmMsg)) go();
+      else {
+        startLockRef.current = false;
+        setStartPending(false);
+      }
     } else {
       Alert.alert("Mode rapide", confirmMsg, [
-        { text: "Annuler", style: "cancel" },
+        { text: "Annuler", style: "cancel", onPress: () => {
+          startLockRef.current = false;
+          setStartPending(false);
+        } },
         { text: "Démarrer", onPress: go },
-      ]);
+      ], { cancelable: true, onDismiss: () => {
+        if (!rapidRef.current.active) {
+          startLockRef.current = false;
+          setStartPending(false);
+        }
+      } });
     }
   };
 
@@ -1179,15 +1141,25 @@ function SendScreen({
   };
 
   const resetProgress = async () => {
-    setSentSet(new Set());
-    await flushPersist(new Set());
+    if (startLockRef.current || nativeLoopRef.current || rapidRef.current.active) {
+      setLastError("Arrêtez la campagne avant de réinitialiser sa progression.");
+      return;
+    }
+    sentSet.clear();
+    setSentRevision((revision) => revision + 1);
+    await flushPersist();
   };
 
   return (
     <View style={{ flex: 1 }}>
       {/* Top back */}
       <View style={styles.topBar}>
-        <TouchableOpacity onPress={onBack} style={styles.backBtn} testID="back-btn">
+        <TouchableOpacity
+          onPress={onBack}
+          style={[styles.backBtn, (rapidMode || loopBusy || startPending) && { opacity: 0.5 }]}
+          disabled={rapidMode || loopBusy || startPending}
+          testID="back-btn"
+        >
           <Feather name="chevron-left" size={22} color={C.primary} />
           <Text style={styles.backText}>Modifier le message</Text>
         </TouchableOpacity>
@@ -1207,7 +1179,7 @@ function SendScreen({
           <Text style={styles.progressRemain}>
             {remaining > 0 ? `${remaining} restants à envoyer` : "Campagne terminée ✓"}
           </Text>
-          {sent > 0 && (
+          {sent > 0 && !rapidMode && !loopBusy && !startPending && (
             <TouchableOpacity
               onPress={() => {
                 if (Platform.OS === "web") {
@@ -1236,61 +1208,14 @@ function SendScreen({
             </TouchableOpacity>
           </View>
           <View style={{ flexDirection: "row", gap: 8, marginTop: 10 }}>
-            <TouchableOpacity
-              style={[styles.modeChip, sendMode === "sim" && styles.modeChipActive]}
-              onPress={() => setSendMode("sim")}
-              testID="mode-sim-btn"
-            >
-              <Feather name="smartphone" size={14} color={sendMode === "sim" ? C.primary : C.muted} />
-              <Text style={[styles.modeChipText, sendMode === "sim" && styles.modeChipTextActive]}>
-                SIM
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.modeChip, sendMode === "infobip" && styles.modeChipActive]}
-              onPress={() => setSendMode("infobip")}
-              testID="mode-infobip-btn"
-            >
-              <Feather name="globe" size={14} color={sendMode === "infobip" ? C.primary : C.muted} />
-              <Text style={[styles.modeChipText, sendMode === "infobip" && styles.modeChipTextActive]}>
-                Infobip
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.modeChip, sendMode === "ovh" && styles.modeChipActive]}
-              onPress={() => setSendMode("ovh")}
-              testID="mode-ovh-btn"
-            >
-              <Feather name="cloud" size={14} color={sendMode === "ovh" ? C.primary : C.muted} />
-              <Text style={[styles.modeChipText, sendMode === "ovh" && styles.modeChipTextActive]}>
-                OVH
-              </Text>
-            </TouchableOpacity>
+            <View style={[styles.modeChip, styles.modeChipActive]} testID="mode-sim">
+              <Feather name="smartphone" size={14} color={C.primary} />
+              <Text style={[styles.modeChipText, styles.modeChipTextActive]}>SIM</Text>
+            </View>
           </View>
 
           {showSettings && (
             <View style={{ marginTop: 14 }}>
-              {isApiMode && (
-                <>
-                  <Text style={[styles.delayLabel, { marginTop: 4 }]}>
-                    Sender ID {isOvhMode ? "(optionnel)" : "(3-11 caractères)"}
-                  </Text>
-                  <TextInput
-                    value={senderId}
-                    onChangeText={(t) => setSenderId(t.replace(/[^A-Za-z0-9 _-]/g, "").slice(0, 11))}
-                    placeholder={isOvhMode ? "vide = numéro court auto" : "INFO SG"}
-                    placeholderTextColor={C.mutedStrong}
-                    style={[styles.input, { marginTop: 6, minHeight: 44 }]}
-                    autoCapitalize="characters"
-                    testID="sender-id-input"
-                  />
-                  <Text style={styles.delayHelp}>
-                    {isOvhMode
-                      ? "Doit être créé sur ovh.com/manager/sms/ → Senders. Si vide, OVH utilise un numéro court automatique."
-                      : "Nom affiché aux destinataires (ex : INFO SG, MILORD)."}
-                  </Text>
-                </>
-              )}
 
               <Text style={[styles.delayLabel, { marginTop: 14 }]}>Délai entre chaque SMS</Text>
               <View style={{ flexDirection: "row", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
@@ -1308,11 +1233,7 @@ function SendScreen({
                 ))}
               </View>
               <Text style={styles.delayHelp}>
-                {isOvhMode
-                  ? "Délai recommandé : 1s minimum pour respecter les rate-limits OVH."
-                  : isInfobipMode
-                    ? "Délai recommandé : 1s minimum pour rester sous le rate-limit Infobip."
-                    : "Recommandé : 1,5s pour éviter le blocage opérateur (anti-spam)."}
+                Recommandé : 1,5s pour éviter le blocage opérateur (anti-spam).
               </Text>
             </View>
           )}
@@ -1331,17 +1252,20 @@ function SendScreen({
             </TouchableOpacity>
           ) : (
             <TouchableOpacity
-              style={[styles.btnPrimary, { marginTop: 14 }]}
+              style={[styles.btnPrimary, { marginTop: 14, opacity: startPending || loopBusy ? 0.55 : 1 }]}
               onPress={startRapid}
               testID="rapid-send-btn"
               activeOpacity={0.85}
+              disabled={startPending || loopBusy}
             >
               <Text style={styles.btnPrimaryText}>
-                {isApiMode
-                  ? `⚡  Envoyer ${remaining} SMS via ${isOvhMode ? "OVH" : (senderId || "API")}`
-                  : isAndroidNative
-                    ? `⚡  Envoyer les ${remaining} SMS automatiquement`
-                    : `⚡  Envoyer les ${remaining} SMS (mode rapide)`}
+                {startPending
+                  ? "Préparation de l’envoi…"
+                  : loopBusy
+                    ? "Arrêt de l’envoi en cours…"
+                    : isAndroidNative
+                  ? `⚡  Envoyer les ${remaining} SMS automatiquement`
+                  : `⚡  Envoyer les ${remaining} SMS (mode rapide)`}
               </Text>
             </TouchableOpacity>
           )
@@ -1352,7 +1276,7 @@ function SendScreen({
           <View style={styles.rapidHint}>
             <Feather name="zap" size={14} color={C.primary} />
             <Text style={styles.rapidHintText}>
-              {(isApiMode || isAndroidNative)
+              {isAndroidNative
                 ? (currentIdx !== null && state.contacts[currentIdx]
                     ? `Envoi en cours : ${contactDisplayName(state.contacts[currentIdx])}${errorCount > 0 ? `  ·  ${errorCount} échec${errorCount > 1 ? "s" : ""}` : ""}`
                     : "Envoi automatique en cours…")
@@ -1371,7 +1295,7 @@ function SendScreen({
               {/Generic failure|GENERIC_FAILURE|RADIO|NETWORK|LIMIT/i.test(lastError) && (
                 <Text style={[styles.errorText, { marginTop: 6, fontStyle: "italic", color: C.muted }]}>
                   Cette erreur vient de ta carte SIM ou de l&apos;opérateur (anti-spam carrier).
-                  Essaie un délai plus long (10-30s), ou utilise le mode OVH/Infobip pour les envois en masse.
+                  Essaie un délai plus long (10-30s) et vérifie la couverture et le crédit de ta carte SIM.
                 </Text>
               )}
               {/PERMISSION/i.test(lastError) && (
@@ -1388,117 +1312,85 @@ function SendScreen({
 
         {/* Mode info badge */}
         {!rapidMode && remaining > 0 && (
-          <View style={[styles.autoBadge, isApiMode && { backgroundColor: C.primaryDim, borderColor: C.primary }]}>
-            <Feather name="zap" size={14} color={isApiMode ? C.primary : C.imessage} />
-            <Text style={[styles.autoBadgeText, isApiMode && { color: C.primary }]}>
-              {isInfobipMode
-                ? `Envoi via API Infobip · expéditeur : ${senderId || "—"}`
-                : isOvhMode
-                  ? `Envoi via API OVH · expéditeur : ${senderId || "numéro court auto"}`
-                  : isAndroidNative
-                    ? "Envoi 100% automatique via ta carte SIM"
-                    : "Envoi semi-automatique (1 tap par SMS)"}
+          <View style={styles.autoBadge}>
+            <Feather name="zap" size={14} color={C.imessage} />
+            <Text style={styles.autoBadgeText}>
+              {isAndroidNative
+                ? "Envoi 100% automatique via ta carte SIM"
+                : "Envoi semi-automatique (1 tap par SMS)"}
             </Text>
           </View>
         )}
 
-        {/* List — capped at MAX_VISIBLE for performance on huge lists */}
         <Text style={[styles.sectionLabel, { marginTop: 24 }]}>
-          À ENVOYER ({remaining})
+          CONTACTS · {total === 0 ? 0 : pageStart + 1}–{Math.min(pageStart + PAGE_SIZE, total)} / {total.toLocaleString("fr-FR")}
         </Text>
-        {(() => {
-          const MAX_VISIBLE = 100;
-          const pending = state.contacts
-            .map((c, i) => ({ c, i }))
-            .filter(({ i }) => !sentSet.has(i));
-          const visible = pending.slice(0, MAX_VISIBLE);
-          const hidden = pending.length - visible.length;
+        <Text style={[styles.delayHelp, { marginTop: 4, marginBottom: 10 }]}>
+          Les contacts envoyés et restants sont accessibles par pages; seuls 100 au maximum sont affichés à la fois.
+        </Text>
+        {visibleContacts.map((c, offset) => {
+          const i = pageStart + offset;
+          const alreadySent = sentSet.has(i);
           return (
-            <>
-              {visible.map(({ c, i }) => {
-                const msg = personalize(state.template, c);
-                return (
-                  <View key={i} style={styles.contactCard} testID={`contact-row-${i}`}>
-                    <Text style={styles.contactName} numberOfLines={1}>
-                      {contactDisplayName(c)}
-                    </Text>
-                    <Text style={styles.contactPhone}>{c.telephone}</Text>
-                    <Text style={styles.contactMsg} numberOfLines={3}>
-                      {msg}
-                    </Text>
-                    <TouchableOpacity
-                      style={styles.btnSend}
-                      onPress={() => {
-                        openSmsFor(i);
-                        markSent(i);
-                      }}
-                      testID={`send-btn-${i}`}
-                      activeOpacity={0.85}
-                    >
-                      <Feather name="send" size={16} color="#FFFFFF" />
-                      <Text style={styles.btnSendText}>  Envoyer</Text>
-                    </TouchableOpacity>
-                  </View>
-                );
-              })}
-              {hidden > 0 && (
-                <View style={[styles.contactCard, { alignItems: "center", paddingVertical: 18 }]}>
-                  <Text style={[styles.contactPhone, { textAlign: "center" }]}>
-                    + {hidden} autre{hidden > 1 ? "s" : ""} contact{hidden > 1 ? "s" : ""} en attente
-                  </Text>
-                  <Text style={[styles.delayHelp, { textAlign: "center", marginTop: 4 }]}>
-                    Utilisez le bouton « Envoyer » en haut pour tout traiter automatiquement.
-                  </Text>
-                </View>
-              )}
-            </>
-          );
-        })()}
-
-        {/* Sent — also capped */}
-        {sent > 0 && (() => {
-          const MAX_VISIBLE_SENT = 50;
-          const sentList = state.contacts
-            .map((c, i) => ({ c, i }))
-            .filter(({ i }) => sentSet.has(i));
-          const visibleSent = sentList.slice(0, MAX_VISIBLE_SENT);
-          const hiddenSent = sentList.length - visibleSent.length;
-          return (
-            <>
-              <Text style={[styles.sectionLabel, { marginTop: 24 }]}>
-                ENVOYÉS ({sent})
+            <View key={i} style={[styles.contactCard, alreadySent && styles.contactCardSent]} testID={`contact-row-${i}`}>
+              <Text style={styles.contactName} numberOfLines={1}>
+                {contactDisplayName(c)}
               </Text>
-              {visibleSent.map(({ c, i }) => (
-                <View key={i} style={[styles.contactCard, styles.contactCardSent]}>
-                  <View style={{ flexDirection: "row", alignItems: "center" }}>
-                    <Feather name="check-circle" size={14} color={C.imessage} />
-                    <Text style={[styles.contactName, { marginLeft: 8, flex: 1 }]} numberOfLines={1}>
-                      {contactDisplayName(c)}
-                    </Text>
-                    <TouchableOpacity
-                      onPress={() => {
-                        const next = new Set(sentSet);
-                        next.delete(i);
-                        setSentSet(next);
-                        persist(next);
-                      }}
-                      testID={`unmark-btn-${i}`}
-                      style={{ padding: 6 }}
-                    >
-                      <Feather name="rotate-ccw" size={14} color={C.muted} />
-                    </TouchableOpacity>
-                  </View>
-                  <Text style={[styles.contactPhone, { marginTop: 2 }]}>{c.telephone}</Text>
-                </View>
-              ))}
-              {hiddenSent > 0 && (
-                <Text style={[styles.delayHelp, { textAlign: "center", marginTop: 8 }]}>
-                  + {hiddenSent} autre{hiddenSent > 1 ? "s" : ""} envoyé{hiddenSent > 1 ? "s" : ""}
-                </Text>
+              <Text style={styles.contactPhone}>{c.telephone}</Text>
+              {alreadySent ? (
+                <TouchableOpacity
+                  onPress={() => unmarkSent(i)}
+                  disabled={rapidMode || loopBusy || startPending}
+                  style={{ paddingVertical: 8, alignSelf: "flex-start", opacity: rapidMode || loopBusy || startPending ? 0.5 : 1 }}
+                  testID={`unmark-btn-${i}`}
+                >
+                  <Text style={styles.resetLink}>✓ Déjà envoyé · annuler</Text>
+                </TouchableOpacity>
+              ) : (
+                <>
+                  <Text style={styles.contactMsg} numberOfLines={3}>
+                    {personalize(state.template, c)}
+                  </Text>
+                  <TouchableOpacity
+                    style={[styles.btnSend, (rapidMode || loopBusy || startPending) && { opacity: 0.5 }]}
+                    disabled={rapidMode || loopBusy || startPending}
+                    onPress={() => {
+                      openSmsFor(i);
+                      markSent(i);
+                    }}
+                    testID={`send-btn-${i}`}
+                    activeOpacity={0.85}
+                  >
+                    <Feather name="send" size={16} color="#FFFFFF" />
+                    <Text style={styles.btnSendText}>  Envoyer</Text>
+                  </TouchableOpacity>
+                </>
               )}
-            </>
+            </View>
           );
-        })()}
+        })}
+
+        {pageCount > 1 && (
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginVertical: 16 }}>
+            <TouchableOpacity
+              style={[styles.btnGhost, listPage === 0 && { opacity: 0.4 }]}
+              disabled={listPage === 0}
+              onPress={() => setListPage((page) => Math.max(0, page - 1))}
+              testID="contacts-prev-page"
+            >
+              <Text style={styles.btnGhostText}>← Précédents</Text>
+            </TouchableOpacity>
+            <Text style={styles.delayHelp}>Page {listPage + 1} / {pageCount}</Text>
+            <TouchableOpacity
+              style={[styles.btnGhost, listPage >= pageCount - 1 && { opacity: 0.4 }]}
+              disabled={listPage >= pageCount - 1}
+              onPress={() => setListPage((page) => Math.min(pageCount - 1, page + 1))}
+              testID="contacts-next-page"
+            >
+              <Text style={styles.btnGhostText}>Suivants →</Text>
+            </TouchableOpacity>
+          </View>
+        )}
       </ScrollView>
     </View>
   );
