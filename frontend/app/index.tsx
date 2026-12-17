@@ -19,6 +19,7 @@ import { Feather } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { parseCsvContacts } from "../lib/csv-import";
 import { loadStoredContacts, saveStoredContacts } from "../lib/contact-storage";
+import { findUnknownPlaceholders, getContactField, personalizeMessage } from "../lib/contact-fields";
 
 // Native SMS sender — Android only, loaded conditionally to avoid web crashes
 let NativeSms: { sendSms?: (phone: string, text: string, sim?: number) => Promise<void> } = {};
@@ -67,41 +68,12 @@ const PROGRESS_STORAGE_KEY = "milord.state.v2.progress";
 const DEFAULT_TEMPLATE = "Bonjour {prenom} {nom},";
 const DEFAULT_DELAY_MS = 1500; // 1.5s between SMS
 
-function slug(s: string): string {
-  return (s || "")
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9_]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-}
-
 // ---------- Helpers ----------
-function personalize(tpl: string, c: Contact): string {
-  return (tpl || "").replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, key) => {
-    const k = slug(key);
-    if (c.fields && Object.prototype.hasOwnProperty.call(c.fields, k)) {
-      return c.fields[k] || "";
-    }
-    // backwards-compat: if old contacts only had prenom/nom/telephone direct props
-    const anyC = c as any;
-    if (k === "prenom" && anyC.prenom) return anyC.prenom;
-    if (k === "nom" && anyC.nom) return anyC.nom;
-    if (k === "telephone" && anyC.telephone) return anyC.telephone;
-    return "";
-  });
-}
-
 // Get a friendly display name for a contact
 function contactDisplayName(c: Contact): string {
-  const f = c.fields || {};
-  const parts: string[] = [];
-  for (const k of ["prenom", "first", "firstname", "first_name", "name"]) {
-    if (f[k]) { parts.push(f[k]); break; }
-  }
-  for (const k of ["nom", "last", "lastname", "last_name", "surname"]) {
-    if (f[k]) { parts.push(f[k]); break; }
-  }
+  const first = getContactField(c, "prenom") || getContactField(c, "name");
+  const last = getContactField(c, "nom");
+  const parts = [first, last].filter(Boolean);
   if (parts.length > 0) return parts.join(" ").trim();
   return c.telephone;
 }
@@ -817,8 +789,7 @@ function TemplateScreen({
   };
 
   const first = contacts[0];
-  const preview = first ? personalize(tpl, first) : tpl;
-  const canSave = tpl.trim().length > 0;
+  const preview = first ? personalizeMessage(tpl, first) : tpl;
 
   // Use detected columns; fallback to keys from first contact if empty
   const placeholders = useMemo(() => {
@@ -827,6 +798,8 @@ function TemplateScreen({
     contacts.forEach((c) => Object.keys(c.fields || {}).forEach((k) => set.add(k)));
     return Array.from(set);
   }, [columns, contacts]);
+  const unknownPlaceholders = findUnknownPlaceholders(tpl, placeholders);
+  const canSave = tpl.trim().length > 0 && unknownPlaceholders.length === 0;
 
   const previewName = first ? contactDisplayName(first).toUpperCase() : "";
 
@@ -836,7 +809,7 @@ function TemplateScreen({
       <ScrollView contentContainerStyle={{ padding: 24, paddingBottom: 140 }}>
         <Text style={styles.h1}>Votre message</Text>
         <Text style={styles.help}>
-          Tape une variable entre accolades — elle sera remplacée par la valeur de cette colonne pour chaque contact.
+          Tape une variable entre accolades — prénom, nom, IBAN et date de naissance sont compatibles avec ou sans accents, espaces ou alias usuels.
         </Text>
 
         {/* Dynamic placeholder pills */}
@@ -869,6 +842,15 @@ function TemplateScreen({
           style={[styles.input, { minHeight: 180, paddingTop: 16, fontSize: 17 }]}
           testID="template-input"
         />
+
+        {unknownPlaceholders.length > 0 && (
+          <View style={styles.errorBox}>
+            <Feather name="alert-triangle" size={14} color="#FF6B6B" />
+            <Text style={styles.errorText}>
+              Variable(s) absente(s) du fichier : {unknownPlaceholders.map((key) => `{${key}}`).join(", ")}. Corrige-les ou importe les colonnes correspondantes avant de continuer.
+            </Text>
+          </View>
+        )}
 
         {first ? (
           <View style={{ marginTop: 24 }}>
@@ -987,7 +969,7 @@ function SendScreen({
   const openSmsFor = (idx: number): boolean => {
     const c = state.contacts[idx];
     if (!c) return false;
-    const body = personalize(state.template, c);
+    const body = personalizeMessage(state.template, c);
     const url = buildSmsUrl(c.telephone, body);
     return triggerSmsUrl(url);
   };
@@ -1041,7 +1023,7 @@ function SendScreen({
         if (sentSet.has(idx)) continue;
         const c = state.contacts[idx];
         if (!c) continue;
-        const body = personalize(state.template, c);
+        const body = personalizeMessage(state.template, c);
         setCurrentIdx(idx);
         try {
           if (isAndroidNative) {
@@ -1393,7 +1375,7 @@ function SendScreen({
               ) : (
                 <>
                   <Text style={styles.contactMsg} numberOfLines={3}>
-                    {personalize(state.template, c)}
+                    {personalizeMessage(state.template, c)}
                   </Text>
                   <TouchableOpacity
                     style={[styles.btnSend, (rapidMode || loopBusy || startPending) && { opacity: 0.5 }]}

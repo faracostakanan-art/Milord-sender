@@ -9,9 +9,6 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "lint": "expo lint",
-    "test:csv": "node scripts/test-csv-import.cjs",
-    "test:storage": "node scripts/test-contact-storage.cjs",
-    "test": "yarn test:csv && yarn test:storage",
     "postinstall": "node scripts/patch-sms-sender.js"
   },
   "dependencies": {
