@@ -52,8 +52,14 @@ const HEADER_ALIASES: Record<string, string> = {
   numero_de_telephone: "telephone",
   n_telephone: "telephone",
   num_telephone: "telephone",
+  numero_mobile: "telephone",
+  numero_portable: "telephone",
   phone_number: "telephone",
   mobile_phone: "telephone",
+  phone_1: "telephone",
+  phone_1_value: "telephone",
+  phone_2: "telephone",
+  phone_2_value: "telephone",
   iban: "iban",
   date_naissance: "date_naissance",
   date_de_naissance: "date_naissance",
@@ -67,13 +73,22 @@ const HEADER_ALIASES: Record<string, string> = {
 
 function canonicalHeader(header: string): string {
   const key = slug(header);
-  return HEADER_ALIASES[key] || key;
+  if (HEADER_ALIASES[key]) return HEADER_ALIASES[key];
+  if (isPhoneHeader(key)) return "telephone";
+  return key;
+}
+
+function isPhoneHeader(headerOrSlug: string): boolean {
+  const key = slug(headerOrSlug);
+  if (HEADER_ALIASES[key] === "telephone") return true;
+  return /^(?:telephone|tel|phone|mobile|portable|gsm)(?:_?\d+)?(?:_(?:value|number))?$/.test(key) ||
+    /^(?:numero|num|n)_?(?:de_)?(?:telephone|tel|mobile|portable)(?:_?\d+)?$/.test(key);
 }
 
 function isHeaderRow(cells: string[]): boolean {
   const recognizedCount = cells.filter((cell) => {
     const key = slug(cell);
-    return Object.prototype.hasOwnProperty.call(HEADER_ALIASES, key) ||
+    return Object.prototype.hasOwnProperty.call(HEADER_ALIASES, key) || isPhoneHeader(key) ||
       ["email", "courriel", "iban", "bic", "code_postal", "adresse"].includes(key);
   }).length;
   // A single alias such as "Mobile" may be an ordinary value in a headerless row.
@@ -82,14 +97,18 @@ function isHeaderRow(cells: string[]): boolean {
 }
 
 function isPhone(value: string): boolean {
-  const v = (value || "").trim();
-  if (!/^\+?[\d\s().-]+$/.test(v)) return false;
+  const v = stripPhoneExtension(value);
+  if (!/^\+?[\d\s().\-/]+$/.test(v)) return false;
   const digits = v.replace(/\D/g, "");
   return digits.length >= 8 && digits.length <= 15;
 }
 
+function stripPhoneExtension(value: string): string {
+  return (value || "").trim().replace(/\s*(?:ext(?:ension)?\.?|poste|post)\s*(?:n[º°o.]*)?\s*[:#.-]?\s*\d+\s*$/i, "");
+}
+
 function normalizePhone(value: string): string {
-  const v = value.trim();
+  const v = stripPhoneExtension(value);
   const digits = v.replace(/\D/g, "");
   return v.startsWith("+") ? `+${digits}` : digits;
 }
@@ -203,12 +222,14 @@ export async function parseCsvContacts(
 
   const headerPresent = !first.value.malformed && isHeaderRow(first.value.cells);
   let columns: string[];
-  let phoneIndex = -1;
+  let phoneIndices: number[] = [];
   let pendingFirst: CsvRecord | null = null;
 
   if (headerPresent) {
     columns = uniqueColumns(first.value.cells);
-    phoneIndex = columns.findIndex((column) => column === "telephone" || column.startsWith("telephone_"));
+    phoneIndices = columns.flatMap((column, index) =>
+      column === "telephone" || /^telephone_\d+$/.test(column) ? [index] : []
+    );
   } else {
     const firstCells = first.value.cells;
     columns = firstCells.map((cell, index) => {
@@ -220,7 +241,7 @@ export async function parseCsvContacts(
       if (firstCells.length <= 3 && index === 1) return "nom";
       return `col${index + 1}`;
     });
-    phoneIndex = columns.findIndex((column) => column === "telephone");
+    phoneIndices = columns.flatMap((column, index) => column === "telephone" ? [index] : []);
     pendingFirst = first.value;
   }
 
@@ -241,9 +262,9 @@ export async function parseCsvContacts(
     if (cells.every((cell) => !cell.trim())) return;
 
     let selectedPhone = "";
-    if (phoneIndex >= 0) {
-      // A named phone column is authoritative: never substitute a numeric ID or IBAN.
-      selectedPhone = cells[phoneIndex] || "";
+    if (phoneIndices.length > 0) {
+      // Use the first valid value among explicitly named phone columns; never substitute an ID or IBAN.
+      selectedPhone = phoneIndices.map((index) => cells[index] || "").find(isPhone) || "";
     } else {
       const candidate = cells.find((cell) => isPhone(cell));
       selectedPhone = candidate || "";

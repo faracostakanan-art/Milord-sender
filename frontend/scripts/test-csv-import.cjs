@@ -77,6 +77,28 @@ const { parseCsvContacts } = moduleRef.exports;
   assert.equal(authoritativePhone.contacts[0].fields.nom, "Valide");
   assert.equal(authoritativePhone.skippedRows, 1);
 
+  const alternatePhoneColumn = await parseCsvContacts(
+    "Prenom,Nom,Téléphone,Mobile\nAlice,Martin,,0612345678",
+  );
+  assert.equal(alternatePhoneColumn.contacts.length, 1, "a valid secondary phone column must be used when the first is empty");
+  assert.equal(alternatePhoneColumn.contacts[0].telephone, "0612345678");
+
+  const phoneTypeBeforeNumber = await parseCsvContacts(
+    "prenom,telephone_type,telephone\nAlice,Mobile,0612345678",
+  );
+  assert.equal(phoneTypeBeforeNumber.contacts.length, 1, "a descriptive telephone_type column must not hide the phone number");
+
+  const googlePhoneHeaders = await parseCsvContacts(
+    "Given Name,Family Name,Phone 1 - Value,Phone 2 - Value,IBAN,Date of Birth\n" +
+    "Amina,Martin,,+33 (0)6 12/34/56/78 ext. 9,FR761234567890,1988-04-05",
+  );
+  assert.equal(googlePhoneHeaders.contacts.length, 1, "Google-style repeated phone headers and common separators should be recognized");
+  assert.equal(googlePhoneHeaders.contacts[0].telephone, "+330612345678");
+  assert.equal(googlePhoneHeaders.contacts[0].fields.prenom, "Amina");
+  assert.equal(googlePhoneHeaders.contacts[0].fields.nom, "Martin");
+  assert.equal(googlePhoneHeaders.contacts[0].fields.iban, "FR761234567890");
+  assert.equal(googlePhoneHeaders.contacts[0].fields.date_naissance, "1988-04-05");
+
   const malformed = await parseCsvContacts('prenom,telephone\n"jamais fermé,0612345678');
   assert.equal(malformed.contacts.length, 0);
   assert.equal(malformed.malformedRows, 1);

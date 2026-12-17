@@ -18,6 +18,7 @@ import { StatusBar } from "expo-status-bar";
 import { Feather } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { parseCsvContacts } from "../lib/csv-import";
+import { loadStoredContacts, saveStoredContacts } from "../lib/contact-storage";
 
 // Native SMS sender — Android only, loaded conditionally to avoid web crashes
 let NativeSms: { sendSms?: (phone: string, text: string, sim?: number) => Promise<void> } = {};
@@ -160,7 +161,9 @@ function triggerSmsUrl(url: string): boolean {
   }
 }
 
-async function pickTextFileWeb(): Promise<string | null> {
+type PickedTextFile = { content: string; name: string };
+
+async function pickTextFileWeb(): Promise<PickedTextFile | null> {
   if (Platform.OS !== "web") {
     let DocumentPicker: any;
     try {
@@ -188,47 +191,46 @@ async function pickTextFileWeb(): Promise<string | null> {
       Alert.alert("Erreur", "Aucun fichier sélectionné (URI vide).");
       return null;
     }
-
-    // Try multiple strategies to read the content (Android content:// URIs are tricky)
-    const errors: string[] = [];
-
-    // Strategy 1 — fetch() works for content:// and file:// on Android
-    try {
-      const r = await fetch(uri);
-      const txt = await r.text();
-      if (typeof txt === "string" && txt.length > 0) return txt;
-      errors.push("fetch: vide");
-    } catch (e: any) {
-      errors.push(`fetch: ${e?.message || e}`);
+    const name = String(asset?.name || "Fichier importé");
+    const extension = name.includes(".") ? name.slice(name.lastIndexOf(".")).toLowerCase() : "";
+    if (extension && ![".csv", ".txt", ".tsv"].includes(extension)) {
+      Alert.alert("Format non pris en charge", "Choisis un fichier .csv, .txt ou .tsv. Les classeurs Excel (.xlsx) doivent d’abord être exportés au format CSV.");
+      return null;
     }
 
-    // Strategy 2 — expo-file-system legacy API
+    // Prefer Expo FileSystem: DocumentPicker copies the selected file to app cache.
+    const errors: string[] = [];
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const FSL = require("expo-file-system/legacy");
       const txt = await FSL.readAsStringAsync(uri, { encoding: "utf8" });
-      if (typeof txt === "string" && txt.length > 0) return txt;
-      errors.push("FS-legacy: vide");
+      if (typeof txt === "string" && txt.length > 0) return { content: txt, name };
+      errors.push("FileSystem legacy : fichier vide");
     } catch (e: any) {
-      errors.push(`FS-legacy: ${e?.message || e}`);
+      errors.push(`FileSystem legacy : ${e?.message || e}`);
     }
 
-    // Strategy 3 — expo-file-system new API
+    // Try the SDK 54 File API for providers whose cache URI needs the newer module.
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const FSN = require("expo-file-system");
       if (FSN.File) {
-        const f = new FSN.File(uri);
-        const txt = await f.text();
-        if (typeof txt === "string" && txt.length > 0) return txt;
-        errors.push("FS-new: vide");
-      } else if (FSN.readAsStringAsync) {
-        const txt = await FSN.readAsStringAsync(uri, { encoding: "utf8" });
-        if (typeof txt === "string" && txt.length > 0) return txt;
-        errors.push("FS-readAs: vide");
+        const txt = await new FSN.File(uri).text();
+        if (typeof txt === "string" && txt.length > 0) return { content: txt, name };
       }
+      errors.push("File API : fichier vide");
     } catch (e: any) {
-      errors.push(`FS-new: ${e?.message || e}`);
+      errors.push(`File API : ${e?.message || e}`);
+    }
+
+    // Last fallback for content:// providers that expose a fetch handler.
+    try {
+      const response = await fetch(uri);
+      const txt = await response.text();
+      if (response.ok && typeof txt === "string" && txt.length > 0) return { content: txt, name };
+      errors.push(`fetch : ${response.status || "réponse vide"}`);
+    } catch (e: any) {
+      errors.push(`fetch : ${e?.message || e}`);
     }
 
     Alert.alert(
@@ -241,13 +243,17 @@ async function pickTextFileWeb(): Promise<string | null> {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
-    input.accept = ".csv,.txt,text/csv,text/plain";
+    input.accept = ".csv,.txt,.tsv,text/csv,text/plain,text/tab-separated-values";
     input.style.display = "none";
     input.onchange = () => {
       const file = input.files && input.files[0];
       if (!file) return resolve(null);
+      if (!/\.(csv|txt|tsv)$/i.test(file.name)) {
+        Alert.alert("Format non pris en charge", "Choisis un fichier .csv, .txt ou .tsv. Les classeurs Excel (.xlsx) doivent d’abord être exportés au format CSV.");
+        return resolve(null);
+      }
       const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onload = () => resolve({ content: String(reader.result || ""), name: file.name });
       reader.onerror = () => resolve(null);
       reader.readAsText(file);
     };
@@ -279,7 +285,15 @@ export default function App() {
       if (!active) return;
       try {
         const parsed = raw ? JSON.parse(raw) : {};
-        const sourceContacts = Array.isArray(parsed.contacts) ? parsed.contacts : [];
+        const legacyContacts = Array.isArray(parsed.contacts) ? parsed.contacts : [];
+        let fileContacts: Contact[] | null = null;
+        try {
+          fileContacts = await loadStoredContacts();
+        } catch (error: any) {
+          if (legacyContacts.length === 0) throw error;
+          Alert.alert("Restauration partielle", `La sauvegarde moderne est illisible; récupération de l’ancienne campagne. ${error?.message || error}`);
+        }
+        const sourceContacts = fileContacts ?? legacyContacts;
         const needsMigration = sourceContacts.some((c: any) => !c || !c.fields);
         const contacts = needsMigration
           ? sourceContacts.map((c: any) => {
@@ -306,10 +320,13 @@ export default function App() {
         };
         stateRef.current = restored;
         setState(restored);
-        // One-way compatibility migration: large contact data is written once, never with every SMS.
-        if (raw && (needsMigration || parsed.template || parsed.sent)) {
+        // Migrate older campaigns out of AsyncStorage's small Android database quota.
+        if (fileContacts === null && sourceContacts.length > 0) {
+          await saveStoredContacts(contacts);
+        }
+        if (raw && (Array.isArray(parsed.contacts) || parsed.template || parsed.sent)) {
           await Promise.all([
-            AsyncStorage.setItem(STORAGE_KEY, JSON.stringify({ contacts, columns: restored.columns })),
+            AsyncStorage.setItem(STORAGE_KEY, JSON.stringify({ columns: restored.columns })),
             AsyncStorage.setItem(TEMPLATE_STORAGE_KEY, JSON.stringify(restored.template)),
             AsyncStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(restored.sent)),
           ]);
@@ -334,7 +351,8 @@ export default function App() {
     const write = async () => {
       const writes: Promise<void>[] = [];
       if ("contacts" in patch || "columns" in patch) {
-        writes.push(AsyncStorage.setItem(STORAGE_KEY, JSON.stringify({ contacts: next.contacts, columns: next.columns || [] })));
+        if ("contacts" in patch) writes.push(saveStoredContacts(next.contacts));
+        writes.push(AsyncStorage.setItem(STORAGE_KEY, JSON.stringify({ columns: next.columns || [] })));
       }
       if ("template" in patch) writes.push(AsyncStorage.setItem(TEMPLATE_STORAGE_KEY, JSON.stringify(next.template)));
       if ("sent" in patch || "contacts" in patch) {
@@ -537,7 +555,7 @@ function ImportScreen({
 }: {
   initial: Contact[];
   onBack: () => void;
-  onNext: (c: Contact[], columns: string[]) => void;
+  onNext: (c: Contact[], columns: string[]) => Promise<void> | void;
 }) {
   const [raw, setRaw] = useState("");
   const sourceRef = useRef("");
@@ -548,6 +566,9 @@ function ImportScreen({
   const [parsing, setParsing] = useState(false);
   const [rowsInProgress, setRowsInProgress] = useState(0);
   const [parseError, setParseError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const savingRef = useRef(false);
   useEffect(() => {
     let cancelled = false;
     const source = sourceRef.current;
@@ -589,11 +610,12 @@ function ImportScreen({
 
   const pickFile = async () => {
     try {
-      const content = await pickTextFileWeb();
-      if (content != null) {
-        sourceRef.current = content;
+      const picked = await pickTextFileWeb();
+      if (picked != null) {
+        sourceRef.current = picked.content;
         setRaw("");
-        setFileName("Fichier chargé ✓");
+        setFileName(`${picked.name} · chargé`);
+        setSaveError(null);
         setInputVersion((version) => version + 1);
       }
     } catch (e: any) {
@@ -601,7 +623,21 @@ function ImportScreen({
     }
   };
 
-  const canContinue = contacts.length > 0;
+  const canContinue = contacts.length > 0 && !parsing && !saving;
+  const continueToTemplate = async () => {
+    if (!canContinue || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await onNext(contacts, columns);
+    } catch (error: any) {
+      setSaveError(`La campagne n’a pas pu être enregistrée. Vérifie l’espace libre puis réessaie. Détail : ${error?.message || error}`);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
 
   return (
     <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
@@ -666,6 +702,7 @@ function ImportScreen({
             setRaw(t);
             sourceRef.current = t;
             setFileName("");
+            setSaveError(null);
             setInputVersion((version) => version + 1);
           }}
           placeholder={"prenom,nom,telephone,email\nElisa,Charbonnel,0671178544,elisa@x.fr"}
@@ -690,9 +727,16 @@ function ImportScreen({
           </View>
         )}
 
+        {!!saveError && (
+          <View style={styles.errorBox}>
+            <Feather name="alert-triangle" size={14} color="#FF6B6B" />
+            <Text style={styles.errorText}>{saveError}</Text>
+          </View>
+        )}
+
         {!parsing && !parseError && contacts.length === 0 && (raw.length > 0 || fileName.length > 0) && (
           <Text style={[styles.help, { marginTop: 10 }]}>
-            Aucun numéro de téléphone valide détecté parmi {parsed.rowsRead.toLocaleString("fr-FR")} ligne(s) lue(s); {parsed.skippedRows.toLocaleString("fr-FR")} ligne(s) écartée(s). Vérifie l’en-tête téléphone et les numéros.
+            Aucun numéro valide détecté parmi {parsed.rowsRead.toLocaleString("fr-FR")} ligne(s) lue(s); {parsed.skippedRows.toLocaleString("fr-FR")} ligne(s) écartée(s). Colonnes reconnues : {columns.length ? columns.join(", ") : "aucune"}. Vérifie l’en-tête téléphone et les numéros.
           </Text>
         )}
 
@@ -732,10 +776,10 @@ function ImportScreen({
         <TouchableOpacity
           style={[styles.btnPrimary, !canContinue && { opacity: 0.35 }]}
           disabled={!canContinue}
-          onPress={() => onNext(contacts, columns)}
+          onPress={() => { void continueToTemplate(); }}
           testID="continue-to-template-btn"
         >
-          <Text style={styles.btnPrimaryText}>Continuer  →</Text>
+          {saving ? <ActivityIndicator color="#FFFFFF" /> : <Text style={styles.btnPrimaryText}>{parsing ? "Analyse en cours…" : "Continuer  →"}</Text>}
         </TouchableOpacity>
       </BottomBar>
     </KeyboardAvoidingView>
