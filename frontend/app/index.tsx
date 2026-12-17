@@ -356,14 +356,7 @@ export default function App() {
       <View style={styles.appWrap}>
         <View style={styles.mobileFrame}>
           {screen === "home" && (
-            <HomeScreen
-              hasDraft={state.contacts.length > 0}
-              onStart={() => setScreen(state.contacts.length > 0 ? "send" : "import")}
-              onGoImport={() => setScreen("import")}
-              onReset={async () => {
-                await update({ contacts: [], template: DEFAULT_TEMPLATE, sent: [], columns: [] });
-              }}
-            />
+            <HomeScreen onStart={() => setScreen("import")} />
           )}
           {screen === "import" && (
             <ImportScreen
@@ -401,17 +394,7 @@ export default function App() {
 }
 
 // ---------- HOME ----------
-function HomeScreen({
-  hasDraft,
-  onStart,
-  onGoImport,
-  onReset,
-}: {
-  hasDraft: boolean;
-  onStart: () => void;
-  onGoImport: () => void;
-  onReset: () => void;
-}) {
+function HomeScreen({ onStart }: { onStart: () => void }) {
   return (
     <ScrollView contentContainerStyle={{ padding: 24, paddingBottom: 60 }} testID="home-screen">
       {/* Hero */}
@@ -430,26 +413,24 @@ function HomeScreen({
         <StepCard
           n={1}
           title="Importez votre fichier"
-          sub={
-            <Text style={styles.stepSub}>
-              CSV avec virgules ou TXT avec <Text style={styles.kbd}>|</Text>
-            </Text>
-          }
+          sub={<Text style={styles.stepSub}>Choisissez un fichier CSV ou TXT</Text>}
         />
         <StepCard
           n={2}
           title="Rédigez votre message"
           sub={
             <Text style={styles.stepSub}>
-              Utilisez <Text style={styles.tag}>{"{prenom}"}</Text> et{" "}
-              <Text style={styles.tag}>{"{nom}"}</Text>
+              Utilisez <Text style={styles.tag}>{"{prenom}"}</Text>,{" "}
+              <Text style={styles.tag}>{"{nom}"}</Text>,{" "}
+              <Text style={styles.tag}>{"{iban}"}</Text> et{" "}
+              <Text style={styles.tag}>{"{date_naissance}"}</Text>
             </Text>
           }
         />
         <StepCard
           n={3}
-          title="Envoyer tout d'un coup"
-          sub={<Text style={styles.stepSub}>Un seul bouton lance tous les SMS en chaîne</Text>}
+          title="Réglez la cadence et démarrez"
+          sub={<Text style={styles.stepSub}>Choisissez l’intervalle entre les SMS avant l’envoi</Text>}
         />
       </View>
 
@@ -460,38 +441,8 @@ function HomeScreen({
         testID="start-btn"
         activeOpacity={0.85}
       >
-        <Text style={styles.btnPrimaryText}>
-          {hasDraft ? "Reprendre l'envoi  →" : "Commencer  →"}
-        </Text>
+        <Text style={styles.btnPrimaryText}>Continuer  →</Text>
       </TouchableOpacity>
-
-      {hasDraft && (
-        <View style={{ flexDirection: "row", gap: 10, marginTop: 10 }}>
-          <TouchableOpacity
-            style={[styles.btnGhost, { flex: 1 }]}
-            onPress={onGoImport}
-            testID="new-campaign-btn"
-          >
-            <Text style={styles.btnGhostText}>Nouveau fichier</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.btnGhost, { flex: 1 }]}
-            onPress={() => {
-              if (Platform.OS === "web") {
-                if (window.confirm("Effacer la campagne en cours ?")) onReset();
-              } else {
-                Alert.alert("Réinitialiser", "Effacer la campagne en cours ?", [
-                  { text: "Annuler", style: "cancel" },
-                  { text: "Effacer", style: "destructive", onPress: onReset },
-                ]);
-              }
-            }}
-            testID="reset-all-btn"
-          >
-            <Text style={[styles.btnGhostText, { color: C.muted }]}>Effacer</Text>
-          </TouchableOpacity>
-        </View>
-      )}
 
       {/* Tip */}
       <View style={styles.tipBox}>
@@ -875,9 +826,7 @@ function TemplateScreen({
           onPress={() => onNext(tpl)}
           testID="save-campaign-btn"
         >
-          <Text style={styles.btnPrimaryText}>
-            Voir mes {contacts.length} contact{contacts.length > 1 ? "s" : ""}  →
-          </Text>
+          <Text style={styles.btnPrimaryText}>Continuer  →</Text>
         </TouchableOpacity>
       </BottomBar>
     </KeyboardAvoidingView>
@@ -906,7 +855,6 @@ function SendScreen({
   const [delayMs, setDelayMs] = useState(DEFAULT_DELAY_MS);
   const [errorCount, setErrorCount] = useState(0);
   const [lastError, setLastError] = useState<string | null>(null);
-  const [showSettings, setShowSettings] = useState(false);
   const rapidRef = useRef({ active: false, queue: [] as number[] });
   const startLockRef = useRef(false);
   const nativeLoopRef = useRef(false);
@@ -1225,44 +1173,33 @@ function SendScreen({
           )}
         </View>
 
-        {/* Mode selector + Sender settings */}
-        <View style={styles.delayBox}>
-          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-            <Text style={styles.delayLabel}>Mode d&apos;envoi</Text>
-            <TouchableOpacity onPress={() => setShowSettings((v) => !v)} testID="toggle-settings-btn">
-              <Feather name={showSettings ? "chevron-up" : "chevron-down"} size={18} color={C.muted} />
-            </TouchableOpacity>
+        {/* Configure the sending cadence before starting */}
+        <View style={styles.delayBox} testID="send-frequency-box">
+          <Text style={styles.delayLabel}>Fréquence d’envoi</Text>
+          <Text style={[styles.delayHelp, { marginTop: 6 }]}>Temps d’attente entre deux SMS</Text>
+          <View style={{ flexDirection: "row", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+            {[1500, 3000, 5000, 10000, 15000, 30000].map((ms) => {
+              const seconds = ms / 1000;
+              const label = seconds === 1.5 ? "1,5" : String(seconds);
+              return (
+                <TouchableOpacity
+                  key={ms}
+                  style={[styles.delayChip, delayMs === ms && styles.delayChipActive]}
+                  onPress={() => setDelayMs(ms)}
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: delayMs === ms }}
+                  testID={`delay-${ms}-btn`}
+                >
+                  <Text style={[styles.delayChipText, delayMs === ms && styles.delayChipTextActive]}>
+                    {label} s
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
           </View>
-          <View style={{ flexDirection: "row", gap: 8, marginTop: 10 }}>
-            <View style={[styles.modeChip, styles.modeChipActive]} testID="mode-sim">
-              <Feather name="smartphone" size={14} color={C.primary} />
-              <Text style={[styles.modeChipText, styles.modeChipTextActive]}>SIM</Text>
-            </View>
-          </View>
-
-          {showSettings && (
-            <View style={{ marginTop: 14 }}>
-
-              <Text style={[styles.delayLabel, { marginTop: 14 }]}>Délai entre chaque SMS</Text>
-              <View style={{ flexDirection: "row", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
-                {[1000, 3000, 5000, 10000, 15000, 30000].map((ms) => (
-                  <TouchableOpacity
-                    key={ms}
-                    style={[styles.delayChip, delayMs === ms && styles.delayChipActive]}
-                    onPress={() => setDelayMs(ms)}
-                    testID={`delay-${ms}-btn`}
-                  >
-                    <Text style={[styles.delayChipText, delayMs === ms && styles.delayChipTextActive]}>
-                      {(ms / 1000).toFixed(0)}s
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-              <Text style={styles.delayHelp}>
-                Recommandé : 1,5s pour éviter le blocage opérateur (anti-spam).
-              </Text>
-            </View>
-          )}
+          <Text style={styles.delayHelp}>
+            Sélection : {delayMs === 1500 ? "1,5" : String(delayMs / 1000)} s entre chaque SMS.
+          </Text>
         </View>
 
         {/* Rapid mode button */}
@@ -1918,34 +1855,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17,
     fontFamily: FONT,
-  },
-
-  // mode chips
-  modeChip: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    paddingVertical: 12,
-    paddingHorizontal: 8,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: C.border,
-    backgroundColor: C.bg,
-  },
-  modeChipActive: {
-    backgroundColor: C.primaryDim,
-    borderColor: C.primary,
-  },
-  modeChipText: {
-    color: C.muted,
-    fontSize: 13,
-    fontWeight: "700",
-    fontFamily: FONT,
-  },
-  modeChipTextActive: {
-    color: C.primary,
   },
 
   // delay selector
